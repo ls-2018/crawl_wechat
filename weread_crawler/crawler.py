@@ -424,6 +424,23 @@ class Crawler:
                     for item, link in zip(new_items, links):
                         if link:
                             item["url"] = link
+                # 按 link 再去重：同一文章可能以不同 review_id 跨页重复出现，
+                # 只按 aid 过滤会让已入库条目再次打印，编号回绕不递增
+                # （uk_link 唯一键会静默丢弃，实际入库数 < 打印数）。
+                if new_items and hasattr(self.store, "has_links"):
+                    known = self.store.has_links(
+                        [i.get("url") or "" for i in new_items]
+                    )
+                    seen_links = set()
+                    kept = []
+                    for item in new_items:
+                        link = item.get("url") or ""
+                        if link:
+                            if link in known or link in seen_links:
+                                continue
+                            seen_links.add(link)
+                        kept.append(item)
+                    new_items = kept
                 new_in_page = self.store.add_articles_batch(book_id, new_items) if new_items else 0
                 new_count += new_in_page
                 budget["batch_total"] = budget.get("batch_total", 0) + new_in_page

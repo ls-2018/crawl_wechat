@@ -219,6 +219,19 @@ class MySqlStore:
             )
             return {row["aid"] for row in cursor.fetchall()}
 
+    def has_links(self, links):
+        """一次 IN 查询返回库中已存在的 link 集合（uk_link 唯一键去重用）。"""
+        values = [l for l in links if l]
+        if not values:
+            return set()
+        placeholders = ",".join(["%s"] * len(values))
+        with self._cursor() as cursor:
+            cursor.execute(
+                f"SELECT link FROM article_info WHERE link IN ({placeholders})",
+                values,
+            )
+            return {row["link"] for row in cursor.fetchall()}
+
     def add_articles_batch(self, account_id, items):
         """executemany 批量写一页文章，一次提交，返回实际新增条数。"""
         if not items:
