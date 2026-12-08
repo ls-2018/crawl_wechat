@@ -1,0 +1,77 @@
+# 微信公众号爬虫配置（由 sync_wx_yaml.sh 从项目 .env 生成）
+# 打包运行时 wx.yaml 是唯一配置源；开发调试时项目 .env 优先
+# 修改后需重启应用生效；键名与环境变量一致
+# Docker MySQL
+DB_HOST: 127.0.0.1
+DB_PORT: 37189
+DB_USER: root
+DB_PASSWORD: wechat123
+QUERY_DB: wechat_query
+
+# 采集器存储：mysql（默认）或 sqlite
+WEREAD_STORE: mysql
+
+# 自动同步间隔（秒）
+SYNC_INTERVAL: 600
+
+# 翻页深度：0 表示一直翻到最后一页
+WEREAD_MAX_PAGES: 0
+
+# 补历史开关：每个公众号先增量抓最新（Pass1），未补完历史的再从断点续补（Pass2），
+# 中断/重启后自动继续，历史补完后自动转纯增量
+WEREAD_FULL: 1
+
+# 是否抓取正文（0 只存标题和链接，速度快）
+WEREAD_WITH_CONTENT: 0
+
+# 单次新增上限（篇），0 为不限
+WEREAD_MAX_NEW: 0
+
+# 触发风控（-2014 需人机校验）后的自动重试间隔（秒），期间会自动打开微信读书客户端
+RISK_RETRY_INTERVAL: 180
+
+# 打开微信读书客户端后自动模拟鼠标点击到校验入口（书架→公众号→文章→☰按钮），
+# 需要「系统设置→隐私与安全性→辅助功能」给运行终端授权；0 为关闭
+WEREAD_AUTO_NAVIGATE: 1
+
+# 风控校验弹窗自动作答（识图选图+确定，默认不设轮数上限），0 为关闭
+WEREAD_AUTO_CAPTCHA: 1
+
+# 视觉识别模式：deepseek / ollama / manual
+# deepseek = DeepSeek 或其他 OpenAI 兼容云端视觉接口
+# ollama   = 本机 Ollama 视觉模型（需先 ollama pull，例如 qwen3-vl:4b）
+# manual   = 不调用任何视觉模型，人工选图，脚本负责点确定
+WEREAD_VISION_PROVIDER: manual
+
+# DeepSeek / 通用 OpenAI 兼容接口；旧 WEREAD_VISION_* 继续兼容。
+# 也可使用 WEREAD_DEEPSEEK_API_KEY / BASE_URL / MODEL 单独配置。
+WEREAD_VISION_API_KEY: 
+WEREAD_VISION_BASE_URL: https://api.deepseek.com/v1
+WEREAD_VISION_MODEL: deepseek-flash
+
+# Ollama 独立配置，不会继承上面的 DeepSeek 地址和模型名。
+WEREAD_OLLAMA_BASE_URL: http://127.0.0.1:11434/v1
+WEREAD_OLLAMA_MODEL: qwen3-vl:4b
+WEREAD_OLLAMA_TIMEOUT: 180
+WEREAD_OLLAMA_API_KEY: 
+# 默认关闭 Qwen3 思考输出；1=开启，default=不发送 think 参数（兼容旧版）。
+WEREAD_OLLAMA_THINKING: 0
+
+# 旧开关：1 = 仅验证码转人工，AX 不可用时的视觉导航仍可使用模型。
+# 若要停用所有视觉模型请求，请设 WEREAD_VISION_PROVIDER=manual。
+# WEREAD_MANUAL_CAPTCHA=0
+
+# 应用端接口开关（默认 0）：i.weread.qq.com 有独立鉴权，Web 登录态对其返回 -2012 登录超时，
+# 需 App 端 token 才可用；1 = 优先 App 接口失败自动回退 Web 端
+WEREAD_USE_APP_API: 0
+
+# 入库前并发预取文章真实链接（正文页 og:url）的线程数，0 为关闭（链接留空由补链接任务回填）
+WEREAD_LINK_WORKERS: 20
+
+# 同步结束后每批补录旧文章链接的条数，0 为不补
+WEREAD_LINK_REPAIR_BATCH: 200
+
+# 数据库备份目录与周期（打包部署时数据落在 ~/.wechat_crawler）
+WEREAD_BACKUP_DIR: ~/.wechat_crawler/data
+WEREAD_BACKUP_INTERVAL: 3600
+WEREAD_BACKUP_MAX_KEEP: 10

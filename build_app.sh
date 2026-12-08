@@ -1,0 +1,221 @@
+#!/bin/bash
+# 打包自包含 macOS .app：内嵌 Python 运行时 + 依赖 + 项目代码
+# 双击即可运行，目标机器无需安装 Python/依赖
+# （仍需：Docker 或本机 MySQL、首次扫码登录、辅助功能授权）
+set -e
+SRC="$(cd "$(dirname "$0")" && pwd)"
+APP_NAME="微信公众号"
+OUT="$SRC/dist"
+CACHE_DIR="$SRC/.appbuild"
+APP="$CACHE_DIR/app/$APP_NAME.app"   # app 只是中间产物，dist 只保留 DMG
+RES="$APP/Contents/Resources"
+
+# python-build-standalone 镜像（npmmirror）
+RUNTIME_VER="cpython-3.12.16+20261201"
+RUNTIME_FILE="$RUNTIME_VER-aarch64-apple-darwin-install_only.tar.gz"
+RUNTIME_URL="https://registry.npmmirror.com/-/binary/python-build-standalone/20261201/$RUNTIME_FILE"
+
+ARCH="$(uname -m)"
+if [ "$ARCH" != "arm64" ]; then
+  echo "[build] 当前架构 $ARCH，脚本内置的是 arm64 运行时，请改 RUNTIME_FILE"; exit 1
+fi
+
+# ---------- 1. 下载/缓存独立 Python 运行时 ----------
+mkdir -p "$CACHE_DIR"
+if [ ! -f "$CACHE_DIR/$RUNTIME_FILE" ]; then
+  echo "[build] 下载独立 Python 运行时（约 40MB，仅首次）"
+  curl -L --fail --retry 2 -o "$CACHE_DIR/$RUNTIME_FILE" "$RUNTIME_URL"
+fi
+
+# ---------- 2. 组装 bundle ----------
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$RES"
+
+cat > "$APP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key><string>$APP_NAME</string>
+	<key>CFBundleDisplayName</key><string>$APP_NAME</string>
+	<key>CFBundleIdentifier</key><string>local.wechat-mp-crawler</string>
+	<key>CFBundleExecutable</key><string>$APP_NAME</string>
+	<key>CFBundleIconFile</key><string>AppIcon</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleShortVersionString</key><string>1.1</string>
+	<key>CFBundleVersion</key><string>4</string>
+	<key>LSUIElement</key><true/>
+	<key>NSHighResolutionCapable</key><true/>
+	<key>LSMinimumSystemVersion</key><string>12.0</string>
+	<key>LSEnvironment</key>
+	<dict>
+		<key>WEREAD_LAUNCH</key><string>1</string>
+		<key>PYTHONNOUSERSITE</key><string>1</string>
+		<key>PYTHONDONTWRITEBYTECODE</key><string>1</string>
+	</dict>
+</dict>
+</plist>
+PLIST
+
+echo "[build] 解压运行时 -> Contents/Resources/runtime"
+mkdir -p "$RES/runtime"
+tar -xzf "$CACHE_DIR/$RUNTIME_FILE" -C "$RES/runtime" --strip-components=1
+PY="$RES/runtime/bin/python3.12"
+
+echo "[build] 复制项目代码 -> Contents/Resources/app"
+rsync -a \
+  --exclude '.git' --exclude '__pycache__' --exclude '*.pyc' \
+  --exclude '/data' --exclude 'venv' --exclude '.env' --exclude 'dist' \
+  --exclude '.appbuild' --exclude '.idea' --exclude 'assets' --exclude 'images' \
+  "$SRC/" "$RES/app/"
+# 悬浮头像素材是运行必需的
+mkdir -p "$RES/app/assets"
+cp "$SRC/assets/luo_xiaohei_sprite.png" "$RES/app/assets/" 2>/dev/null || true
+
+echo "[build] 安装依赖进内嵌运行时"
+"$PY" -m pip install --no-cache-dir --quiet -r "$SRC/requirements.txt"
+"$PY" -m pip install --no-cache-dir --quiet --upgrade pip >/dev/null 2>&1 || true
+
+# ---------- 2.5 生成应用图标（罗小黑奔跑帧 + 浅色圆角底） ----------
+echo "[build] 生成应用图标（罗小黑）"
+SYSTEM_PY="$(command -v python3 || true)"
+[ -z "$SYSTEM_PY" ] && SYSTEM_PY="/opt/miniconda3/bin/python3"
+WEREAD_SRC="$SRC" "$SYSTEM_PY" - <<'ICON'
+from PIL import Image, ImageDraw
+import os
+
+S = 1024
+sprite = Image.open(
+    os.path.join(os.environ["WEREAD_SRC"], "assets", "luo_xiaohei_sprite.png")
+).convert("RGBA")
+frame_w = sprite.width // 12
+# 选第 4 帧（奔跑姿态较舒展）
+frame = sprite.crop((3 * frame_w, 0, 4 * frame_w, sprite.height))
+frame = frame.crop(frame.getbbox())
+
+img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+d = ImageDraw.Draw(img)
+d.rounded_rectangle([0, 0, S, S], radius=180, fill=(235, 242, 248, 255))
+
+size = 1024
+ratio = min(size / frame.width, size / frame.height)
+nf = frame.resize(
+    (int(frame.width * ratio), int(frame.height * ratio)), Image.LANCZOS
+)
+layer = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+layer.alpha_composite(nf, ((S - nf.width) // 2, (S - nf.height) // 2))
+img = Image.alpha_composite(img, layer)
+
+os.makedirs("/tmp/wxicon.iconset", exist_ok=True)
+for s in (16, 32, 64, 128, 256, 512, 1024):
+    img.resize((s, s), Image.LANCZOS).save(f"/tmp/wxicon.iconset/icon_{s}x{s}.png")
+ICON
+iconutil -c icns /tmp/wxicon.iconset -o "$RES/AppIcon.icns" 2>/dev/null \
+  && echo "[build] 图标生成成功" || echo "[build] 图标生成失败（不影响打包）"
+
+# ---------- 3. python 作为 bundle 主程序（无脚本中转，TCC 直接归属 app） ----------
+# sitecustomize：由 LSEnvironment 的 WEREAD_LAUNCH 触发，引导运行 main.py 并重定向日志
+cat > "$RES/runtime/lib/python3.12/site-packages/sitecustomize.py" <<'SITESITE'
+import os
+import sys
+
+# multiprocessing spawn 的子进程（web/爬虫/资源跟踪器）也继承 WEREAD_LAUNCH，
+# 但它们以 python -c 启动（argv[0] == '-c'）——绝不能在这里再执行 main.py，
+# 否则子进程会撞单实例锁直接退出，导致 Web 和爬虫静默死亡。
+if os.getenv("WEREAD_LAUNCH") == "1":
+    base = sys.prefix                       # Contents/MacOS（lib 符号链接所在层）
+    # 布局 A：runtime/bin 启动 -> prefix=runtime -> app 在 Resources/app
+    # 布局 B：MacOS 下的 python 副本启动 -> prefix=MacOS -> app 在 Contents/Resources/app
+    app_dir = os.path.join(os.path.dirname(base), "app")
+    if not os.path.isdir(app_dir):
+        app_dir = os.path.join(os.path.dirname(base), "Resources", "app")
+    sys.path.insert(0, app_dir)
+    if sys.argv[0] == "-c":
+        # multiprocessing spawn 子进程：日志 fd 已继承，只装时间戳包装，
+        # 绝不执行 main.py（会撞单实例锁导致 Web/爬虫静默死亡）
+        try:
+            from weread_crawler.logstamp import install
+            install()
+        except Exception:
+            pass
+    else:
+        log_dir = os.path.expanduser("~/.wechat_crawler/logs")
+        os.makedirs(log_dir, exist_ok=True)
+        log = open(os.path.join(log_dir, "app.log"), "ab", buffering=0)
+        os.dup2(log.fileno(), 1)
+        os.dup2(log.fileno(), 2)
+        main = os.path.join(app_dir, "main.py")
+        with open(main, encoding="utf-8") as f:
+            code = f.read()
+        gl = {"__name__": "__main__", "__file__": main}
+        try:
+            exec(compile(code, main, "exec"), gl)
+        except SystemExit:
+            pass
+        # site 阶段抛 SystemExit 会被判为 Fatal Python error 并刷栈，用 os._exit 干净退出
+        sys.stdout.flush()
+        os._exit(0)
+SITESITE
+
+cp "$RES/runtime/bin/python3.12" "$APP/Contents/MacOS/$APP_NAME"
+chmod +x "$APP/Contents/MacOS/$APP_NAME"
+# python 沿"二进制所在目录/lib/python3.12"找标准库；相对链接保证 app 移动后仍有效
+ln -sfn "../Resources/runtime/lib" "$APP/Contents/MacOS/lib"
+
+# ---------- 3. 代码签名：优先自签证书（TCC 身份稳定，权限只授一次），失败退回 ad-hoc ----------
+IDENTITY="WeChatMP-Crawler"
+if ! security find-identity -v -p codesigning 2>/dev/null | grep -q "$IDENTITY"; then
+  echo "[build] 首次运行：创建自签名代码签名证书（信任设置可能弹一次密码确认）"
+  CERT_DIR="$CACHE_DIR/cert"
+  mkdir -p "$CERT_DIR"
+  openssl req -newkey rsa:2048 -x509 -days 3650 -nodes \
+    -keyout "$CERT_DIR/key.pem" -out "$CERT_DIR/cert.pem" \
+    -subj "/CN=$IDENTITY" \
+    -addext "keyUsage=digitalSignature" \
+    -addext "extendedKeyUsage=codeSigning" 2>/dev/null
+  openssl pkcs12 -export -out "$CERT_DIR/identity.p12" \
+    -inkey "$CERT_DIR/key.pem" -in "$CERT_DIR/cert.pem" \
+    -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1 \
+    -passout pass:import 2>/dev/null
+  security import "$CERT_DIR/identity.p12" -k "$HOME/Library/Keychains/login.keychain-db" \
+    -P import -T /usr/bin/codesign
+  # 自签证书必须显式信任才能用于代码签名（用户域信任）
+  security add-trusted-cert -p codeSign -k "$HOME/Library/Keychains/login.keychain-db" \
+    "$CERT_DIR/cert.pem" 2>/dev/null || true
+  rm -f "$CERT_DIR/identity.p12"
+fi
+if ! SIGN_ERR=$(codesign --force --deep --sign "$IDENTITY" "$APP" 2>&1); then
+  echo "[build] 自签证书签名失败：$SIGN_ERR"
+  echo "[build] 退回 ad-hoc 签名"
+  codesign --force --deep -s - "$APP"
+fi
+# 注意：-dv 对自签证书不显示 Authority，必须 -dvvv 才能确认签名身份
+echo "[build] 签名: $(codesign -dvvv "$APP" 2>&1 | grep -m1 Authority || echo ad-hoc)"
+
+SIZE=$(du -sh "$APP" | cut -f1)
+echo "[build] app 构建完成 ($SIZE, 中间产物在 .appbuild/app/, 不进 dist)"
+
+# ---------- 4. 打包 DMG（拖拽安装盘）；dist 只保留 DMG ----------
+echo "[build] 打包 DMG"
+rm -rf "$OUT/$APP_NAME.app"   # 清理历史遗留的 dist 内 app
+DMG_STAGE="$CACHE_DIR/dmg-stage"
+rm -rf "$DMG_STAGE"
+mkdir -p "$DMG_STAGE"
+cp -R "$APP" "$DMG_STAGE/"
+ln -s /Applications "$DMG_STAGE/Applications"
+cat > "$DMG_STAGE/使用说明.txt" <<'README_DMG'
+【微信公众号爬虫 安装说明】
+
+1. 将「微信公众号.app」拖入右侧 Applications 文件夹
+2. 打开「应用程序 → 微信公众号」（首次运行需右键 → 打开，绕过 Gatekeeper）
+3. 首次启动会自动弹出授权引导：
+   - 系统设置 → 隐私与安全性 → 辅助功能（勾选本应用）
+   - 系统设置 → 隐私与安全性 → 屏幕录制（勾选本应用）
+4. 微信读书首次使用需扫码登录
+5. 前置要求：本机安装并启动 Docker（MySQL 容器会自动拉起）
+6. 数据与备份位置：~/.wechat_crawler（MySQL 数据 / 每小时备份 / conf / 日志）
+README_DMG
+hdiutil create -volname "微信公众号" -srcfolder "$DMG_STAGE" \
+  -ov -format UDZO "$OUT/微信公众号.dmg" >/dev/null 2>&1 \
+  && echo "[build] DMG 已生成: $OUT/微信公众号.dmg" \
+  || echo "[build] DMG 打包失败"

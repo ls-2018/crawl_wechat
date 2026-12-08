@@ -1,31 +1,336 @@
 # -*- coding: utf-8 -*-
+import atexit
 import multiprocessing
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
 
-from sub.crawl import Crawl
-from sub.server import Server
-from sub.db import Backup
+# 全部日志输出加 [HH:MM:SS] 时间前缀（子进程在各自模块里也会装）
+from weread_crawler.logstamp import install as _install_logstamp
 
-off_check = False
+_install_logstamp()
+
+# 退出时 multiprocessing 资源追踪器会把子进程遗留的信号量当作泄漏告警，
+# 将其加入解释器警告参数，使追踪器子进程也忽略这一条
+_LEAK_WARNING = "ignore::UserWarning"
+if _LEAK_WARNING not in sys.warnoptions:
+    sys.warnoptions.append(_LEAK_WARNING)
+
+import pymysql
+
+from sub.config import db_host, db_password, db_port, db_user, query_db
+from sub.crawl import run_crawl
+from sub.floating import run_floating
+from sub.server import run_server
+
+WEB_PORT = 13001
 
 
-class PomodoroApp:
-    def __init__(self, *args, **kwargs):
-        self.process = []
-        # 创建队列用于进程间通信
+def acquire_single_instance_lock():
+    """保证只有一个 main.py 实例：两个进程会互相干扰（双倍请求触发风控）。"""
+    import fcntl
+    from weread_crawler.config import CONFIG_DIR
+
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    handle = open(CONFIG_DIR / "main.lock", "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
+MYSQL_CONTAINER = "crawl-wechat-mysql"
+
+
+def ensure_mysql_container():
+    """程序启动时自动安装/启动 MySQL 容器（docker compose）。"""
+    compose = os.getenv("WEREAD_COMPOSE_FILE", "")
+    if not compose or not os.path.exists(compose):
+        return
+    # Finder/Dock 启动的 app PATH 很短，docker 需要按绝对路径探测
+    from weread_crawler.backup import find_docker
+
+    docker = find_docker()
+    try:
+        result = subprocess.run(
+            [docker, "ps", "--format", "{{.Names}}"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if MYSQL_CONTAINER in result.stdout.split():
+            return
+        print("[main] MySQL 容器未运行，自动安装启动（docker compose up -d）…",
+              flush=True)
+        subprocess.run(
+            [docker, "compose", "-f", compose, "up", "-d"],
+            check=False, timeout=180,
+        )
+    except FileNotFoundError:
+        print("[main] 未检测到 docker，跳过容器自动启动", flush=True)
+    except Exception as exc:
+        print(f"[main] MySQL 容器自动启动失败：{exc}", flush=True)
+
+
+def db_watchdog(interval=30):
+    """运行期自动检测 DB：连接断开时自动拉起 MySQL 容器并等待恢复。
+
+    数据库操作本身有 ping(reconnect=True) 自动重连，这里负责容器级恢复。
+    """
+    import pymysql
+
+    def _ok():
+        try:
+            pymysql.connect(
+                host=db_host, port=db_port, user=db_user,
+                password=db_password, charset="utf8mb4",
+                connect_timeout=3,
+            ).close()
+            return True
+        except Exception:
+            return False
+
+    while True:
+        if not _ok():
+            print("[main] 检测到数据库断开，自动恢复容器…", flush=True)
+            ensure_mysql_container()
+            for _ in range(60):  # 最多等 5 分钟恢复
+                if _ok():
+                    print("[main] 数据库已恢复", flush=True)
+                    break
+                time.sleep(5)
+            else:
+                print("[main] 数据库恢复超时，下个周期继续检测", flush=True)
+        time.sleep(interval)
+
+
+def wait_for_mysql(timeout=60):
+    """等待 Docker MySQL 就绪，并确保目标数据库存在。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            conn = pymysql.connect(
+                host=db_host,
+                port=db_port,
+                user=db_user,
+                password=db_password,
+                charset="utf8mb4",
+                connect_timeout=3,
+            )
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    f"CREATE DATABASE IF NOT EXISTS `{query_db}` "
+                    "DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+                )
+            conn.close()
+            return True
+        except Exception as exc:
+            print(f"[main] 等待 MySQL（{db_host}:{db_port}）：{exc}", flush=True)
+            time.sleep(2)
+    return False
+
+
+class CrawlApp:
+    def __init__(self):
         self.queue = multiprocessing.Queue(maxsize=100)
-        self.ui_server = Server(self.queue)
-        self.crawl = Crawl(self.queue)
+        self.status_queue = multiprocessing.Queue(maxsize=100)
+        self.wake_event = multiprocessing.Event()
+        self.processes = [
+            multiprocessing.Process(
+                target=run_server, args=(self.queue, WEB_PORT), name="wechat-web"
+            ),
+            multiprocessing.Process(
+                target=run_crawl,
+                args=(self.queue, self.status_queue, self.wake_event),
+                name="weread-sync",
+            ),
+        ]
+        atexit.register(self._shutdown)
+        self._stopping = False
 
-        self.process.append(multiprocessing.Process(target=self.ui_server.run))
-        self.process.append(multiprocessing.Process(target=self.crawl.run))
+    def _shutdown(self):
+        self._stopping = True
+        for process in self.processes:
+            if process.is_alive():
+                process.terminate()
+        for process in self.processes:
+            process.join(timeout=3)
+        for process in self.processes:
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=1)
+        for queue in (self.queue, self.status_queue):
+            if queue is None:
+                continue
+            try:
+                queue.close()
+                queue.join_thread()
+            except Exception:
+                pass
+
+    def _on_signal(self, signum, frame):
+        print(f"[main] 收到退出信号（{signum}），正在关闭…", flush=True)
+        self._shutdown()
+        try:
+            from AppKit import NSApplication
+
+            NSApplication.sharedApplication().terminate_(None)
+        except Exception:
+            os._exit(0)
+
+    def _watch_processes(self):
+        """子进程崩溃自动拉起（用户退出时 _stopping=True 不再重启）。"""
+        while not getattr(self, "_stopping", False):
+            time.sleep(20)
+            if getattr(self, "_stopping", False):
+                return
+            for index, process in enumerate(self.processes):
+                if process.is_alive():
+                    continue
+                code = process.exitcode
+                print(f"[main] 子进程 {process.name} 退出（code={code}），"
+                      "5s 后自动重启", flush=True)
+                time.sleep(5)
+                if getattr(self, "_stopping", False):
+                    return
+                try:
+                    if process.name == "weread-sync":
+                        new_process = multiprocessing.Process(
+                            target=run_crawl,
+                            args=(self.queue, self.status_queue, self.wake_event),
+                            name="weread-sync",
+                        )
+                    else:
+                        new_process = multiprocessing.Process(
+                            target=run_server, args=(self.queue, WEB_PORT),
+                            name="wechat-web",
+                        )
+                    new_process.start()
+                    self.processes[index] = new_process
+                    print(f"[main] 子进程 {new_process.name} 已重启"
+                          f"（pid={new_process.pid}）", flush=True)
+                except Exception as exc:
+                    print(f"[main] 重启子进程失败：{exc}", flush=True)
 
     def start(self):
-        for process in self.process:
+        signal.signal(signal.SIGINT, self._on_signal)
+        signal.signal(signal.SIGTERM, self._on_signal)
+        for process in self.processes:
             process.start()
-        for process in self.process:
-            process.join()
+        print(f"[main] Web 已启动：http://127.0.0.1:{WEB_PORT}", flush=True)
+        threading.Thread(target=self._watch_processes, daemon=True).start()
+        if run_floating(
+            self.status_queue, self.wake_event, self.processes, WEB_PORT
+        ):
+            return
+        try:
+            for process in self.processes:
+                process.join()
+        except KeyboardInterrupt:
+            self._shutdown()
 
 
-if __name__ == '__main__':
-    app = PomodoroApp()
-    app.start()
+if __name__ == "__main__":
+    lock = acquire_single_instance_lock()
+    if lock is None:
+        print(
+            "[main] 已有实例在运行（旧进程未退出），本次启动中止。"
+            "请先确认旧实例已退出，或执行：pkill -f '微信公众号.app'",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    # 启动数据库定时备份（每小时，最多 10 份）
+    from weread_crawler import backup
+
+    backup.start_background()
+
+    # 启动 DB 看门狗：运行期自动检测断连并恢复容器
+    import threading
+
+    threading.Thread(target=db_watchdog, name="db-watchdog", daemon=True).start()
+
+    # MySQL 未运行时自动通过 docker compose 安装启动
+    ensure_mysql_container()
+
+    # 隐私权限自检（打包成 .app 后需单独授权，用于风控自动处理）：
+    # 辅助功能（AX 点击）+ 屏幕录制（验证码截图识别）
+    # 授权提醒只弹一次（状态落盘），避免 ad-hoc 重新打包后每次启动都弹窗
+    try:
+        import json
+        from pathlib import Path
+
+        from Quartz import (
+            CGPreflightScreenCaptureAccess,
+            CGRequestScreenCaptureAccess,
+        )
+
+        from ApplicationServices import AXIsProcessTrusted
+
+        state_path = Path.home() / ".config" / "weread-crawler" / "tcc_state.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            tcc_state = json.loads(state_path.read_text() or "{}")
+        except Exception:
+            tcc_state = {}
+
+        def _notify_open(message: str, pane: str, legacy_pane: str, key: str):
+            """首次缺权限时弹通知+打开设置页；之后只记日志。"""
+            if tcc_state.get(key):
+                return
+            subprocess.run(
+                ["osascript", "-e",
+                 f'display notification "{message}" with title "微信公众号"'],
+                check=False,
+            )
+            opened = subprocess.run(["open", pane], capture_output=True)
+            if opened.returncode != 0:
+                subprocess.run(["open", legacy_pane], capture_output=True)
+            tcc_state[key] = time.time()
+            try:
+                state_path.write_text(json.dumps(tcc_state))
+            except OSError:
+                pass
+
+        if not AXIsProcessTrusted():
+            print("[main] 缺少辅助功能权限：请在 系统设置 → 隐私与安全性 → "
+                  "辅助功能 中勾选本应用", flush=True)
+            _notify_open(
+                "请在 系统设置→隐私与安全性→辅助功能 中勾选本应用",
+                "x-apple.systempreferences:com.apple.settings.privacy"
+                "?Privacy_Accessibility",
+                "x-apple.systempreferences:com.apple.preference.security"
+                "?Privacy_Accessibility",
+                "ax_prompted",
+            )
+        if not CGPreflightScreenCaptureAccess():
+            CGRequestScreenCaptureAccess()  # 触发系统授权弹窗
+            print("[main] 缺少屏幕录制权限：请在 系统设置 → 隐私与安全性 → "
+                  "屏幕录制 中勾选本应用（验证码截图识别需要）", flush=True)
+            _notify_open(
+                "请在 系统设置→隐私与安全性→屏幕录制 中勾选本应用",
+                "x-apple.systempreferences:com.apple.settings.privacy"
+                "?Privacy_ScreenCapture",
+                "x-apple.systempreferences:com.apple.preference.security"
+                "?Privacy_ScreenCapture",
+                "sc_prompted",
+            )
+    except ImportError:
+        pass
+
+    if not wait_for_mysql():
+        print(
+            "[main] MySQL 未就绪，请先执行：docker compose up -d",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    # 提前建表，避免 Web 先于同步进程访问空库
+    from weread_crawler.mysql_store import MySqlStore
+
+    MySqlStore().close()
+    print("[main] MySQL 已就绪", flush=True)
+    CrawlApp().start()

@@ -1,0 +1,480 @@
+import fcntl
+import os
+import random
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from . import config
+from .api import WeReadClient
+from .errors import AuthExpired, RiskControl
+from .session import WeReadSession
+from .store import open_store
+
+
+def _log(message):
+    print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
+
+
+def _log_dead_account(title, book_id):
+    """失效账号单独记账：追加到 ~/.wechat_crawler/logs/dead_accounts.log。
+
+    只记账号，一行一条，格式：账号名\tbook_id；每个账号只记一次。
+    """
+    path = Path.home() / ".wechat_crawler" / "logs" / "dead_accounts.log"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and book_id in path.read_text(encoding="utf-8"):
+            return
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"{title}\t{book_id}\n")
+    except OSError:
+        pass
+
+
+class _LinkFetcher:
+    """并发获取文章真实链接（正文页 og:url），每个工作线程独立会话。"""
+
+    def __init__(self, workers=4):
+        self.workers = max(1, int(workers))
+        self._local = threading.local()
+
+    def _client(self):
+        client = getattr(self._local, "client", None)
+        if client is None:
+            session = WeReadSession()
+            session.ensure(interactive=False)
+            client = WeReadClient(session)
+            self._local.client = client
+        return client
+
+    def fetch(self, review_id):
+        """单篇取链接；失败留空，交由每轮同步结束后的补链接任务兜底。"""
+        try:
+            return self._client().article_link(review_id)
+        except Exception as exc:
+            _log(f"    链接获取失败 {review_id}: {exc}")
+            return ""
+
+    def fetch_many(self, review_ids):
+        """并发取一批链接，返回与入参顺序一致的链接列表。"""
+        if self.workers <= 1:
+            return [self.fetch(rid) for rid in review_ids]
+        with ThreadPoolExecutor(max_workers=self.workers) as pool:
+            return list(pool.map(self.fetch, review_ids))
+
+
+class Crawler:
+    def __init__(self, session, store=None, page_interval=None, content_interval=None,
+                 account_interval=None):
+        self.session = session
+        self.client = WeReadClient(session)
+        self.store = store or open_store()
+        self.page_interval = config.DEFAULT_PAGE_INTERVAL if page_interval is None else page_interval
+        self.content_interval = (
+            config.DEFAULT_CONTENT_INTERVAL if content_interval is None else content_interval
+        )
+        self.account_interval = (
+            config.DEFAULT_ACCOUNT_INTERVAL if account_interval is None else account_interval
+        )
+        # 并发取链接的线程数，0 为关闭（链接留空，交给补链接任务）
+        self.link_workers = int(os.getenv("WEREAD_LINK_WORKERS", "20"))
+        # 当前正在爬的公众号名，触发风控时供自动导航搜索定位
+        self.current_account = None
+        self._link_fetcher = None
+
+    def _human_touch(self):
+        """偶发干扰行为：像人切换页面一样访问一次书架页，
+        稀释「纯接口裸奔」的请求特征。"""
+        try:
+            self.session.request("GET", config.WEREAD_WEB_BASE + "/web/shelf")
+            _log("    干扰行为：访问书架页（模拟人切换页面）")
+        except Exception:
+            pass
+
+    @staticmethod
+    def _sleep(seconds, label="缓冲"):
+        """模拟人类节奏的随机等待：中位数≈基础间隔，多数偏短、偶发长停顿。"""
+        if not seconds or seconds <= 0:
+            return
+        # 对数正态分布：比均匀分布更像人的行为——大部分偏快，偶尔拖长
+        actual = seconds * random.lognormvariate(0, 0.45)
+        # 偶尔像人一样停下来看一会儿内容（~12% 概率的长停顿）
+        if random.random() < 0.12:
+            actual = max(actual, seconds * random.uniform(2.0, 3.0))
+        actual = min(actual, seconds * 3.0)
+        _log(f"    {label} {actual:.1f}s")
+        time.sleep(actual)
+
+    def sync(self, account_filter=None, max_pages=None, with_content=True, full=False,
+             interactive=False, max_new_articles=None, on_progress=None,
+             defer_check=None):
+        max_pages = config.DEFAULT_MAX_PAGES if max_pages is None else max_pages
+        budget = {
+            "remaining": max_new_articles or 0,
+            "limited": bool(max_new_articles),
+            "batch_total": 0,
+        }
+        self.session.ensure(interactive=interactive)
+        rows = self.store.accounts()
+        known = {
+            row["book_id"]: row["title"]
+            for row in rows
+            if row.get("title") and row["title"] != row["book_id"]
+        }
+        accounts = self.client.subscriptions(titles=known, resolve=True)
+        if not accounts:
+            _log("书架「公众号」分组为空。请先在微信读书里订阅公众号。")
+            return {"accounts": 0, "new_articles": 0, "cap_hit": False}
+        selected = accounts
+        resumable = account_filter is None
+        if account_filter:
+            keyword = str(account_filter).strip().lower()
+
+            def matches(items):
+                return [
+                    a for a in items
+                    if keyword in str(a["title"]).lower() or keyword == a["book_id"].lower()
+                ]
+
+            selected = matches(accounts)
+            if not selected:
+                _log("已知名称里没有匹配项，正在获取公众号名称…")
+                accounts = self.client.subscriptions(titles=known, resolve=True)
+                selected = matches(accounts)
+            if not selected:
+                _log(f"没有匹配的公众号：{account_filter}")
+                return {"accounts": 0, "new_articles": 0, "cap_hit": False}
+
+        total_accounts = len(selected)
+        base_index = 0
+        skipped = 0
+        if resumable:
+            round_started = self.store.begin_round()
+            # 只跳过「本轮已爬过且历史已补完」的账号；
+            # 补历史中断的账号（backfilled=0）不跳过，下轮从断点自动续爬
+            done_ids = {
+                row["book_id"] for row in rows
+                if int(row.get("last_crawl_at") or 0) >= round_started
+                and int(row.get("backfilled") or 0) == 1
+            }
+            skipped = sum(1 for a in selected if a["book_id"] in done_ids)
+            if skipped:
+                selected = [a for a in selected if a["book_id"] not in done_ids]
+                base_index = skipped
+                _log(f"续传上次中断进度，跳过已完成 {skipped} 个公众号")
+                if not selected:
+                    self.store.end_round()
+                    _log("上次进度已全部完成")
+                    return {
+                        "accounts": skipped,
+                        "new_articles": 0,
+                        "cap_hit": False,
+                    }
+
+        for account in selected:
+            if account["title"] and account["title"] != account["book_id"]:
+                self.store.upsert_account(account["book_id"], account["title"], account["cover"])
+
+        _log(f"开始同步 {len(selected)} 个公众号"
+             f"（{'全量' if full else '增量'}，正文：{'开' if with_content else '关'}）")
+
+        def report(index, added, title=""):
+            if on_progress is None:
+                return
+            try:
+                on_progress(index, total_accounts, added, title)
+            except Exception:
+                pass
+
+        total_new = 0
+        cap_hit = False
+        deferred = 0
+        relogins = 0
+        consecutive_account_errors = 0
+        # 书架里失效公众号的占位条目：公众号迁移/注销/冻结后旧条目变成
+        # 这种名字，爬不到任何文章，自动导航去搜索它也永远搜不到
+        dead_marks = ("已迁移", "已注销", "已冻结")
+        for index, account in enumerate(selected):
+            position = f"{base_index + index + 1}/{total_accounts}"
+            if any(m in (account["title"] or "") for m in dead_marks):
+                _log(f"[{position}] 跳过失效条目「{account['title']}」"
+                     "（公众号已迁移/注销/冻结：请在微信读书里搜索并关注"
+                     "新账号，旧条目可取关）")
+                _log_dead_account(account["title"], account["book_id"])
+                continue
+            self.current_account = account["title"]
+            if defer_check is not None:
+                try:
+                    retry_after = float(defer_check(account["title"]) or 0)
+                except Exception:
+                    retry_after = 0
+                if retry_after > 0:
+                    deferred += 1
+                    _log(f"[{position}] 临时延后「{account['title']}」，"
+                         f"{retry_after/60:.0f} 分钟后再试，先处理后续公众号")
+                    continue
+            _log(f"[{position}] 正在爬取 {account['title']}")
+            report(base_index + index + 1, total_new, account["title"])
+
+            def account_progress(new_count, title=account["title"]):
+                report(base_index + index + 1, total_new + new_count, title)
+
+            account_ok = False
+            while True:
+                try:
+                    total_new += self._crawl_account(
+                        account, max_pages, with_content, full, budget,
+                        position=position,
+                        progress=account_progress,
+                    )
+                    account_ok = True
+                    break
+                except AuthExpired:
+                    relogins += 1
+                    if not interactive or relogins > 3:
+                        raise
+                    _log(f"登录态中途失效，启动独立登录（{relogins}/3）…")
+                    self._relogin_subprocess()
+                    time.sleep(5)
+                except RiskControl:
+                    raise
+                except Exception as exc:
+                    # 单个账号的偶发异常（名称解析、单页结构、DB 抖动等）
+                    # 不能中断整轮，否则后面的公众号永远轮不到。
+                    # 未 mark_account，下轮/下次启动会自动重试该账号。
+                    consecutive_account_errors += 1
+                    _log(f"{position}[{account['title']}] 账号处理失败，"
+                         f"跳过并稍后重试（连续 {consecutive_account_errors} 个失败）："
+                         f"{type(exc).__name__}: {exc}")
+                    if consecutive_account_errors >= 5:
+                        raise RuntimeError(
+                            f"连续 {consecutive_account_errors} 个公众号处理失败，"
+                            "疑似全局故障，结束本轮等待下次重试"
+                        ) from exc
+                    break
+            if account_ok:
+                consecutive_account_errors = 0
+                if defer_check is not None:
+                    try:
+                        defer_check(account["title"], success=True)
+                    except Exception:
+                        pass
+            report(base_index + index + 1, total_new, account["title"])
+            if budget["limited"] and budget["remaining"] <= 0:
+                cap_hit = True
+                _log(f"达到单次新增上限 {max_new_articles} 篇，剩余公众号稍后继续")
+                break
+            if index < len(selected) - 1:
+                self._sleep(self.account_interval, "公众号间隔")
+        if not cap_hit and deferred == 0:
+            self.store.end_round()
+        if deferred:
+            _log(f"本轮有 {deferred} 个公众号处于临时延后，"
+                 "保留轮次，到期后自动重试")
+        _log(f"同步完成，本次新增 {total_new} 篇，本地共 {self.store.article_count()} 篇")
+        return {
+            "accounts": len(selected), "new_articles": total_new,
+            "cap_hit": cap_hit, "deferred": deferred,
+        }
+
+    def _relogin_subprocess(self):
+        """独立进程里完成扫码，避免 Tk 窗口异常把监听进程带崩。"""
+        try:
+            subprocess.run(
+                [sys.executable, "-m", "weread_crawler", "login"],
+                cwd=str(config.PROJECT_ROOT),
+                timeout=300,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise AuthExpired("独立登录进程超时")
+        self.session.reload()
+        self.session.ensure(interactive=False)
+
+    def _crawl_account(self, account, max_pages, with_content, full, budget=None,
+                       position="", progress=None):
+        """单个公众号的两遍调度，兼容中断续爬与增量抓新：
+
+        - Pass 1（增量）：永远从 offset=0 往回翻，抓最新发布的文章，
+          整页都已入库即停。补历史期间也能第一时间抓到新文章。
+        - Pass 2（补历史）：仅当历史未补完（backfilled=0）时执行，
+          从落盘的 backfill_offset 断点继续往更早翻，重启后不丢进度。
+        """
+        budget = budget or {"remaining": 0, "limited": False}
+        pos = f"[{position}] " if position else ""
+        book_id = account["book_id"]
+        title = account["title"]
+        self.store.ensure_account(book_id, title)
+        backfilled, backfill_offset = self.store.backfill_state(book_id)
+        account_new = {"count": 0}
+        last_review_id = None
+
+        def on_pass_new(n, last_id=None):
+            account_new["count"] += n
+            nonlocal last_review_id
+            if last_id and not last_review_id:
+                last_review_id = last_id
+            if progress is not None:
+                try:
+                    progress(account_new["count"])
+                except Exception:
+                    pass
+            return account_new["count"]
+
+        # Pass 1：增量抓新。仅当历史已补完（backfilled=1）或历史有断点
+        # （offset>0）时执行；全新公众号从 0 开始补历史时天然覆盖最新页，
+        # 跳过 Pass1 避免整段历史重复请求。
+        new1 = 0
+        if backfilled or backfill_offset > 0:
+            new1, _ = self._crawl_pass(
+                book_id, title, 0, is_backfill=False,
+                max_pages=max_pages, with_content=with_content, budget=budget,
+                pos=pos, on_page_new=on_pass_new,
+            )
+        # Pass 2：补历史（从断点继续）
+        if full and not backfilled:
+            if backfill_offset:
+                _log(f"{pos}[{title}] 历史未补完，从 offset={backfill_offset} 继续往更早补")
+            new2, _ = self._crawl_pass(
+                book_id, title, backfill_offset, is_backfill=True,
+                max_pages=max_pages, with_content=with_content, budget=budget,
+                pos=pos, on_page_new=on_pass_new,
+            )
+        else:
+            new2 = 0
+
+        total = self.store.article_count(book_id)
+        self.store.mark_account(book_id, total, last_review_id, None)
+        _log(f"{title} ({position}) 新增 {account_new['count']} 篇")
+        return account_new["count"]
+
+    def _crawl_pass(self, book_id, title, start_offset, is_backfill,
+                    max_pages, with_content, budget, pos="", on_page_new=None):
+        """一遍翻页抓取。
+
+        is_backfill=False：增量模式，从最新往回翻，整页已入库即停，
+            不推进历史断点；
+        is_backfill=True ：补历史模式，从 start_offset 往更早翻，
+            每页落盘断点，翻到最早（groups==0）标记 backfilled=1。
+        返回 (本遍新增数, 首篇文章 review_id)。
+        """
+        label = "补历史" if is_backfill else "增量"
+        offset = start_offset
+        new_count = 0
+        first_review_id = None
+        pages = 0
+        try:
+            while max_pages <= 0 or pages < max_pages:
+                if budget["limited"] and budget["remaining"] <= 0:
+                    break
+                articles, groups = self.client.articles_page(book_id, offset=offset)
+                if groups == 0:
+                    if is_backfill:
+                        self.store.mark_backfilled(book_id)
+                        _log(f"{pos}[{title}] 已翻到最早一页，历史补抓完成")
+                    break
+                pages += 1
+                times = [a["publish_time"] for a in articles if a.get("publish_time")]
+                span = ""
+                if times:
+                    newest = time.strftime("%Y-%m-%d", time.localtime(max(times)))
+                    oldest = time.strftime("%Y-%m-%d", time.localtime(min(times)))
+                    span = f"，{newest} ~ {oldest}"
+                _log(f"{pos}  [{label}] 第 {pages} 页：{groups} 组 / {len(articles)} 篇"
+                     f"（offset={offset}{span}）")
+                mp_name = next((a.get("mp_name") for a in articles if a.get("mp_name")), "")
+                if mp_name and mp_name != title:
+                    avatar = next((a.get("mp_avatar") for a in articles if a.get("mp_avatar")), "")
+                    self.store.upsert_account(book_id, mp_name, avatar)
+                    title = mp_name
+                # 整页去重 + 批量入库：一次 IN 查询判断已存在，一次 executemany 写入
+                existing = self.store.has_articles([a["review_id"] for a in articles])
+                new_items = []
+                for item in articles:
+                    if budget["limited"] and budget["remaining"] <= 0:
+                        break
+                    first_review_id = first_review_id or item["review_id"]
+                    if item["review_id"] in existing:
+                        continue
+                    if with_content:
+                        try:
+                            content_html, link = self.client.article_content_with_link(
+                                item["review_id"]
+                            )
+                            item["content_html"] = content_html
+                            if link:
+                                item["url"] = link
+                        except RiskControl:
+                            raise
+                        except Exception as exc:
+                            _log(f"{pos}  正文抓取失败 {item['review_id']}: {exc}")
+                        self._sleep(self.content_interval, "正文缓冲")
+                    new_items.append(item)
+                # 入库前并发预取真实链接（正文页 og:url），标题与链接合一行打印
+                if new_items and self.link_workers > 0 and not with_content:
+                    if self._link_fetcher is None:
+                        self._link_fetcher = _LinkFetcher(self.link_workers)
+                    links = self._link_fetcher.fetch_many(
+                        [i["review_id"] for i in new_items]
+                    )
+                    for item, link in zip(new_items, links):
+                        if link:
+                            item["url"] = link
+                new_in_page = self.store.add_articles_batch(book_id, new_items) if new_items else 0
+                new_count += new_in_page
+                budget["batch_total"] = budget.get("batch_total", 0) + new_in_page
+                if budget["limited"]:
+                    budget["remaining"] = max(0, budget["remaining"] - new_in_page)
+                current_total = None
+                if on_page_new is not None and new_in_page:
+                    current_total = on_page_new(new_in_page, first_review_id)
+                if new_items:
+                    # 每篇文章的编号递增：基础值是入库前该公众号的累计新增
+                    base = (current_total if current_total is not None else new_count) - new_in_page
+                    for idx, item in enumerate(new_items, 1):
+                        line = f"{pos}[{title}]  [{base + idx}]  {item.get('title') or '(未取到标题)'}"
+                        if item.get("url"):
+                            line = f"{line}  {item['url']}"
+                        _log(line)
+                if budget["limited"] and budget["remaining"] <= 0:
+                    break
+                # 增量模式：整页都已入库，说明更新的文章已抓完，结束本遍
+                if not is_backfill and new_in_page == 0:
+                    break
+                offset += groups
+                # 补历史：每页落盘断点，中断/重启后可从该位置继续
+                if is_backfill:
+                    self.store.set_backfill_offset(book_id, offset)
+                if max_pages <= 0 or pages < max_pages:
+                    if random.random() < 0.10:
+                        self._human_touch()
+                        time.sleep(random.uniform(0.5, 2.0))
+                    self._sleep(self.page_interval, "翻页缓冲")
+        except (RiskControl, AuthExpired):
+            raise
+        except Exception as exc:
+            _log(f"{pos}[{title}] {label}抓取中断：{exc}（下次从 offset={offset} 继续）")
+        return new_count, first_review_id
+
+
+class FileLock:
+    def __init__(self, path=None):
+        self.path = path or config.LOCK_PATH
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.handle = open(self.path, "w")
+        try:
+            fcntl.flock(self.handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.handle.close()
+            raise RuntimeError("已有抓取任务在运行")
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        fcntl.flock(self.handle, fcntl.LOCK_UN)
+        self.handle.close()

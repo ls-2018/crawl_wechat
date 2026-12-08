@@ -144,7 +144,12 @@
                         sort: true,
                         totalRow: true,
                         templet: function (d) {
-                            var date = new Date(d.create_time * 1000);
+                            var val = d.create_time;
+                            if (val == null) return '';
+                            // 兼容 datetime 字符串（"YYYY-MM-DD HH:MM:SS"）与 unix 时间戳
+                            var date = (typeof val === 'number')
+                                ? new Date(val * 1000)
+                                : new Date(String(val).replace(' ', 'T'));
                             var year = date.getFullYear();
                             var mon = date.getMonth() + 1;
                             var day = date.getDate();
