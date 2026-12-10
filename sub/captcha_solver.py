@@ -47,6 +47,7 @@ from sub.weread_ui import (
     _find_dialog_bands,
     _ocr_text_boxes,
     captcha_dialog_present,
+    captcha_dialog_title,
     find_captcha_tiles,
     find_confirm_button_in_image,
     reopen_accounts_page,
@@ -72,6 +73,16 @@ PROMPT = (
     "判断哪张图的内容与描述词一致，只输出那一张图的编号（一个 1~6 的数字），"
     "不要输出其他任何内容，不要列出多个编号。"
 )
+
+PROMPT_MULTI = (
+    "人机验证题目（多选）：6 张图片中可能有多张符合描述词，描述词写在"
+    "蓝色标题栏的引号里。图片从左到右、从上到下编号 1~6。"
+    "输出所有与描述词内容相符的图片编号，用英文逗号分隔（如 1,4,6），"
+    "宁缺毋滥：不确定的不要选。不要输出其他任何内容。"
+)
+
+# 标题含这些词 = 多选题（「选择所有符合描述的图片」）
+_MULTI_TITLE_WORDS = ("所有", "全部", "哪些", "哪几")
 
 
 def _env_flag(name):
@@ -333,12 +344,15 @@ def vision_chat(image_path, prompt):
     return text
 
 
-def _vision_answer(image_path, full_image=False):
-    """把截图发给多模态模型，返回答案编号列表（1~6）；失败返回 None。"""
+def _vision_answer(image_path, full_image=False, multi=False):
+    """把截图发给多模态模型，返回答案编号列表（1~6）；失败返回 None。
+
+    multi=True 时题目为「选择所有符合描述的图片」，取模型给出的全部编号。
+    """
     if full_image:
         print("[captcha] 弹窗裁剪失败，本次发送整窗截图（压缩后）",
               flush=True)
-    text = vision_chat(image_path, PROMPT)
+    text = vision_chat(image_path, PROMPT_MULTI if multi else PROMPT)
     if text is None:
         return None
 
@@ -347,6 +361,13 @@ def _vision_answer(image_path, full_image=False):
     if not digits:
         print(f"[captcha] 模型未返回有效编号：{text!r}", flush=True)
         return None
+    if multi:
+        uniq = sorted({int(d) for d in digits})
+        # 模型偶尔无视指令复述 1~6 全部编号：视为无效，按失败重试
+        if len(uniq) >= 6:
+            print(f"[captcha] 多选答案异常（几乎全选）：{text!r}", flush=True)
+            return None
+        return uniq
     return [int(digits[-1])]
 
 
@@ -671,8 +692,16 @@ def solve_once(max_rounds=None, wait_first=150.0, account_name=None):
                 except Exception as exc:
                     print(f"[captcha] 裁剪弹窗异常，改用全图识别：{exc}",
                           flush=True)
+                # 标题含「所有/全部」= 多选题，需要点选全部符合的图
+                try:
+                    title = captcha_dialog_title(dialog if cropped else tmp)
+                except Exception:
+                    title = ""
+                multi = any(w in title for w in _MULTI_TITLE_WORDS)
+                if multi:
+                    print(f"[captcha] 检测到多选题：{title!r}", flush=True)
                 idx = _vision_answer(dialog if cropped else tmp,
-                                     full_image=not cropped)
+                                     full_image=not cropped, multi=multi)
             finally:
                 try:
                     os.remove(dialog)
@@ -690,7 +719,7 @@ def solve_once(max_rounds=None, wait_first=150.0, account_name=None):
                       f"（连续 {model_failures} 次），稍后重试", flush=True)
                 continue
             model_failures = 0
-            answers.append(idx[0])
+            answers.append(tuple(idx))
 
             if _captcha_blocked_by_hidden_window():
                 print("[captcha] 识别期间窗口被最小化，放弃本轮选图，"

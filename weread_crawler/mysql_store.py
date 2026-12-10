@@ -157,6 +157,15 @@ class MySqlStore:
             row = cursor.fetchone() or {}
             return int(row.get("backfilled") or 0), int(row.get("backfill_offset") or 0)
 
+    def pending_backfill(self):
+        """历史未补完的公众号数量（0 = 全部补完，同步转入每小时全量轮扫）。"""
+        with self._cursor() as cursor:
+            cursor.execute(
+                "SELECT COUNT(*) AS n FROM weread_accounts WHERE backfilled=0"
+            )
+            row = cursor.fetchone()
+        return int(row["n"]) if row else 0
+
     # ---------- 同步轮次 ----------
     def begin_round(self):
         """返回本轮同步的起始时间；若上次中断则沿用，便于续传。"""

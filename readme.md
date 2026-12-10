@@ -86,6 +86,7 @@
 | QUERY_DB | wechat_query | 业务数据库 |
 | WEREAD_STORE | mysql | 改成 `sqlite` 可切回本地单文件库 |
 | SYNC_INTERVAL | 600 | 定时同步间隔（秒） |
+| WEREAD_DONE_SYNC_INTERVAL | 3600 | 全部历史补完后，每轮全量轮扫的间隔（秒） |
 | WEREAD_MAX_PAGES | 0 | 0 表示一直翻到最后一页 |
 | WEREAD_FULL | 1 | 补历史；补完后自动转增量 |
 | WEREAD_WITH_CONTENT | 0 | 1 才抓取正文 |
@@ -120,6 +121,19 @@
 ```bash
 ./build_app.sh    # 产出 dist/微信公众号.dmg（arm64）
 ```
+
+### 一键发布 GitHub Release
+
+先安装并登录 GitHub CLI（`gh auth login`），然后执行：
+
+```bash
+./release.sh                                              # 自动递增补丁版本并发布
+./release.sh v1.2.0 "修复多选题验证码，优化同步与链接补录"  # 指定版本和修改摘要
+./release.sh -m "本次发布说明" --draft                      # 先发草稿，确认后再公开
+./release.sh --dry-run                                    # 只检查，不提交/构建/发布
+```
+
+脚本会依次完成：敏感文件与 Python 语法检查、提交未忽略的改动、构建并校验带版本号的 DMG、推送分支和标签、创建 GitHub Release。Release Notes 自动包含提交记录、文件变更统计、安装说明及 DMG 的 SHA-256。发布只生成安装包，不会覆盖或重启 `/Applications` 中正在运行的应用。
 
 ## 开发调试（源码运行）
 
@@ -175,6 +189,7 @@ python3 -m weread_crawler export --format json,csv,md          # 导出
 ## 同步与风控行为
 
 - 首次同步按「最新 → 更早」补全所有公众号历史，补完自动转增量；进度落盘，重启从断点继续。
+- **全部公众号历史补完后**，自动转入每小时一次的全量轮扫（`WEREAD_DONE_SYNC_INTERVAL`，默认 3600 秒），持续捕捉新文章。
 - 每页返回 20 个推送组（可能 40~50 篇）；请求限速并带随机抖动与偶发「干扰行为」，模拟人类节奏。
 - 列表请求遇网络错误、5xx、429 自动退避重试（最多 4 次）；单个账号异常跳过不阻塞整轮。
 - 触发风控（-2014 需人机校验）后：

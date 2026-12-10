@@ -644,6 +644,7 @@ _AX_CAPTCHA_CACHE = {"at": 0.0, "value": False}
 # 弹窗标题/说明里的特征词。不要用「安全」这类文章正文也常出现的泛词。
 _CAPTCHA_PROMPT_WORDS = (
     "验证", "驗證", "请选择", "請選擇", "选择最符合", "選擇最符合",
+    "选择所有", "選擇所有", "符合描述",
     "请点击", "請點擊", "拖动", "拖動", "滑块", "滑塊",
     "人机", "人機", "captcha",
 )
@@ -660,7 +661,8 @@ def _is_captcha_prompt(text):
     if not t or len(t) > 30:
         return False
     if any(k in t for k in (
-        "选择最符合", "選擇最符合", "请选择", "請選擇", "请点击", "請點擊",
+        "选择最符合", "選擇最符合", "选择所有", "選擇所有", "符合描述",
+        "请选择", "請選擇", "请点击", "請點擊",
         "拖动", "拖動", "滑块", "滑塊", "人机验证", "人機驗證",
         "安全验证", "安全驗證", "完成验证", "完成驗證", "进行验证", "進行驗證",
         "验证码", "驗證碼", "captcha",
@@ -752,6 +754,33 @@ def _captcha_text_evidence(image_path, header, confirm):
         print(f"[weread-ui] 弹窗文字校验：标题={prompt_text!r} "
               f"按钮={confirm_text!r}", flush=True)
     return prompt_ok, confirm_ok
+
+
+def captcha_dialog_title(image_path):
+    """读取弹窗标题/说明区的 OCR 文字（拼接），供判定单选/多选。
+
+    读不到返回 ""。
+    """
+    from PIL import Image
+
+    try:
+        with Image.open(image_path) as im:
+            img = im.convert("RGB")
+        header, _ = _find_dialog_bands(img)
+    except Exception:
+        return ""
+    if header is None:
+        return ""
+    y0, y1, x0, x1 = header
+    dw = max(1.0, x1 - x0)
+    region = (x0 - dw * 0.10, max(0, y0 - 18), x1 + dw * 0.10,
+              y1 + dw * 0.95)
+    texts = []
+    for text, tx0, ty0, tx1, ty1 in _ocr_text_boxes(image_path):
+        cx, cy = (tx0 + tx1) / 2, (ty0 + ty1) / 2
+        if (region[0] <= cx <= region[2] and region[1] <= cy <= region[3]):
+            texts.append(text)
+    return " ".join(texts)
 
 
 def captcha_dialog_present(image_path):
@@ -1042,6 +1071,8 @@ def _post_click(x, y):
 
     用户要求微信读书可以一直最小化、绝不自动弹回。因此窗口不可见时
     这里直接拒绝，不调用 _ensure_weread_window、不激活、不移动光标；
+    窗口可见时点击前必须把微信读书带到最前台（全局点击只作用于前台
+    窗口，带不到前台就拒绝，避免点到其他应用）；
     后台候选图点击由 _click_captcha_tile_background 单独尝试。
     """
     bounds = _find_weread_window()
@@ -1053,6 +1084,10 @@ def _post_click(x, y):
     if not (wx - 20 <= x <= wx + ww + 20 and wy - 20 <= y <= wy + wh + 20):
         print(f"[weread-ui] 拒绝鼠标点击：({x:.0f},{y:.0f}) 不在微信读书窗口 "
               f"{tuple(round(v) for v in (wx, wy, ww, wh))} 内", flush=True)
+        return False
+    if not _activate_weread():
+        print("[weread-ui] 无法把微信读书带到最前台：拒绝全局鼠标点击，"
+              "避免落到其他应用窗口", flush=True)
         return False
     orig = CGEventGetLocation(CGEventCreate(None))
     jx = x + random.uniform(-3, 3)  # 人的点击不会精确落在几何中心

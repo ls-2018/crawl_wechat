@@ -27,6 +27,8 @@ def _env_bool(name, default=False):
 
 
 RISK_RETRY_INTERVAL = int(os.getenv("RISK_RETRY_INTERVAL", "180"))
+# 全部公众号历史补完之后，每轮全量轮扫的间隔（秒），默认 1 小时
+DONE_SYNC_INTERVAL = int(os.getenv("WEREAD_DONE_SYNC_INTERVAL", "3600"))
 # 深夜安静时段（小时），期间暂停爬取模拟作息；起=止 表示全天不禁用。
 # 默认禁用（0/0）；需要时在 .env 设 WEREAD_QUIET_START=1 / WEREAD_QUIET_END=7
 QUIET_START = int(os.getenv("WEREAD_QUIET_START", "0"))
@@ -87,6 +89,8 @@ class Crawl:
         self._risk_streak = 0
         self._hidden_global_hits = 0
         self._cycle_started = 0.0
+        # 全部公众号历史补完标记：补完后轮扫间隔切到 DONE_SYNC_INTERVAL
+        self._all_done = False
         # 同一账号连续恢复失败（搜索页假点击、无弹窗等）时临时延后，
         # 避免一个账号堵住后面全部公众号；到期后自动重试，不标记完成。
         self._account_failures = {}
@@ -114,7 +118,13 @@ class Crawl:
             result = self.sync_once()
             if result and result.get("new_articles") and not self.risk_hit:
                 self.repair_pending_links()
-            timeout = max(60, self.interval)
+            if not self.risk_hit:
+                was_done = self._all_done
+                self._all_done = self._history_all_backfilled()
+                if self._all_done and not was_done:
+                    print(f"[sync] 全部公众号历史已补完，转入每 "
+                          f"{DONE_SYNC_INTERVAL/60:.0f} 分钟全量轮扫", flush=True)
+            timeout = max(60, DONE_SYNC_INTERVAL if self._all_done else self.interval)
             if self.risk_hit:
                 # 风控解除前不发任何请求：只等自动作答/人工处理确认通过后唤醒。
                 # 忽略过期的延迟唤醒（求解仍在进行时继续等），
@@ -386,6 +396,23 @@ class Crawl:
             "message": "需人机校验，已打开微信读书；完成后会自动继续",
         })
 
+    def _history_all_backfilled(self):
+        """书架公众号历史是否全部补完；补完后轮扫间隔切到 1 小时全量。"""
+        store = None
+        try:
+            store = open_store()
+            if not hasattr(store, "pending_backfill"):
+                return False
+            return store.pending_backfill() == 0
+        except Exception:
+            return False
+        finally:
+            if store is not None:
+                try:
+                    store.close()
+                except Exception:
+                    pass
+
     def sync_once(self):
         store = None
         try:
@@ -452,6 +479,7 @@ class Crawl:
             max_new_articles=int(os.getenv("WEREAD_MAX_NEW", "0")),
             on_progress=self._progress,
             defer_check=self._defer_check,
+            on_article=self._article,
         )
         if result.get("deferred"):
             waits = [
@@ -566,6 +594,15 @@ class Crawl:
         finally:
             if store is not None:
                 store.close()
+
+    def _article(self, account, title, position="", added=0):
+        self._status({
+            "type": "article",
+            "account": account,
+            "text": title,
+            "position": position,
+            "added": added,
+        })
 
     def _progress(self, index, total, added, title=""):
         self._status({

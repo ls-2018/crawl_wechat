@@ -80,6 +80,11 @@ LOG_PATH = Path.home() / "Library" / "Logs" / "weread-crawler.log"
 LAUNCH_AGENT_LABEL = "com.local.weread-crawler"
 LAUNCH_AGENT_PATH = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCH_AGENT_LABEL}.plist"
 
+# 文章详情落盘开关：1 = 爬正文时同步把文章详情写入 CONTEXT_DIR（按账号分子目录）
+SAVE_CONTEXT = os.environ.get("WEREAD_SAVE_CONTEXT", "0") == "1"
+CONTEXT_DIR = Path(os.path.expanduser(
+    os.environ.get("WEREAD_CONTEXT_DIR") or (Path.home() / ".wechat_crawler" / "context")))
+
 # 数据库定时备份（打包部署时由 wx.yaml 指定到 ~/.wechat_crawler/data）
 BACKUP_DIR = Path(os.path.expanduser(os.environ.get("WEREAD_BACKUP_DIR") or (DATA_DIR / "backup")))
 BACKUP_INTERVAL = int(os.environ.get("WEREAD_BACKUP_INTERVAL", "3600"))

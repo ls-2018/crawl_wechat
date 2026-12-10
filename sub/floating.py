@@ -135,6 +135,24 @@ class FloatingView(NSView):
         self.controller.quit_app()
 
 
+class TipView(NSView):
+    """宠物上方常显状态条（不随悬浮窗收起而隐藏）。"""
+
+    def initWithController_(self, controller):
+        self = objc.super(TipView, self).init()
+        if self is None:
+            return None
+        self.controller = controller
+        self.setAutoresizingMask_(NSViewWidthSizable | NSViewHeightSizable)
+        return self
+
+    def isOpaque(self):
+        return False
+
+    def drawRect_(self, rect):
+        self.controller.draw_tip()
+
+
 class FloatingApp:
     def __init__(self, status_queue, wake_event, processes, port):
         self.status_queue = status_queue
@@ -221,6 +239,30 @@ class FloatingApp:
         self.view.setFrame_(NSMakeRect(0, 0, width, height))
         self.window.setContentView_(self.view)
         self.window.orderFrontRegardless()
+
+        # 常显状态条：独立小窗贴在宠物上方，忽略鼠标
+        self.tip_w, self.tip_h = 340.0, 20.0
+        self.last_tip_frame = None
+        tip_rect = NSMakeRect(
+            self.ball_x - self.tip_w / 2,
+            self.ball_y + COLLAPSED / 2 + 2,
+            self.tip_w, self.tip_h,
+        )
+        self.tip_window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+            tip_rect, 0, NSBackingStoreBuffered, False
+        )
+        self.tip_window.setOpaque_(False)
+        self.tip_window.setBackgroundColor_(NSColor.clearColor())
+        self.tip_window.setHasShadow_(False)
+        self.tip_window.setLevel_(3)
+        self.tip_window.setReleasedWhenClosed_(False)
+        self.tip_window.setHidesOnDeactivate_(False)
+        self.tip_window.setCollectionBehavior_(17)
+        self.tip_window.setIgnoresMouseEvents_(True)
+        self.tip_view = TipView.alloc().initWithController_(self)
+        self.tip_view.setFrame_(NSMakeRect(0, 0, self.tip_w, self.tip_h))
+        self.tip_window.setContentView_(self.tip_view)
+        self.tip_window.orderFrontRegardless()
 
         self.menu = self._build_menu()
         NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
@@ -329,6 +371,20 @@ class FloatingApp:
             )
             self.last_frame = frame
 
+        # 状态条贴在面板顶缘上方，跟随拖拽与展开动画
+        tx = self.ball_x - self.tip_w / 2
+        ty = self.ball_y + height / 2 + 2
+        tx = max(screen.origin.x + 4,
+                 min(tx, screen.origin.x + screen.size.width - self.tip_w - 4))
+        ty = min(ty, screen.origin.y + screen.size.height - self.tip_h - 4)
+        tip_frame = (round(tx, 1), round(ty, 1))
+        if tip_frame != self.last_tip_frame:
+            self.tip_window.setFrame_display_(
+                NSMakeRect(tx, ty, self.tip_w, self.tip_h), True
+            )
+            self.last_tip_frame = tip_frame
+        self.tip_view.setNeedsDisplay_(True)
+
         self.status_counter += 1
         if self.status_counter >= 15:
             self.status_counter = 0
@@ -376,13 +432,11 @@ class FloatingApp:
                     hovered,
                 )
 
-        if progress > 0.8:
-            text = (
-                self.icons[self.hover_index]["hint"]
-                if self.hover_index is not None
-                else self.status_text
+        if progress > 0.8 and self.hover_index is not None:
+            self._draw_text(
+                self.icons[self.hover_index]["hint"],
+                cx, 26, self.status_font, self.status_color,
             )
-            self._draw_text(text, cx, 26, self.status_font, self.status_color)
 
     # ---------- 图标按钮 ----------
     def _draw_icon_button(self, cx, cy, kind, scale, alpha, hovered):
@@ -547,6 +601,29 @@ class FloatingApp:
             NSMakePoint(x - size.width / 2, y - size.height / 2), attributes
         )
 
+    def draw_tip(self):
+        text = self.status_text or ""
+        if not text:
+            return
+        attrs = {
+            NSFontAttributeName: self.status_font,
+            NSForegroundColorAttributeName: self.status_color,
+        }
+        string = NSString.stringWithString_(text)
+        size = string.sizeWithAttributes_(attrs)
+        w, h = self.tip_w, self.tip_h
+        pill_w = min(size.width + 14, w)
+        pill_h = size.height + 5
+        path = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+            NSMakeRect((w - pill_w) / 2, (h - pill_h) / 2, pill_w, pill_h),
+            pill_h / 2, pill_h / 2,
+        )
+        NSColor.colorWithCalibratedWhite_alpha_(0.0, 0.55).setFill()
+        path.fill()
+        string.drawAtPoint_withAttributes_(
+            NSMakePoint((w - size.width) / 2, (h - size.height) / 2), attrs
+        )
+
     # ---------- 悬浮 ----------
     def on_enter(self):
         self.collapse_deadline = None
@@ -645,6 +722,22 @@ class FloatingApp:
                     self.status_text = f"{account} ({index}/{total}) +{added} 篇"
                 else:
                     self.status_text = f"{index}/{total} · +{added} 篇"
+                self.dot_color = NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                    0.96, 0.62, 0.04, 1.0
+                )
+            elif kind == "article":
+                self.pet_active = True
+                account = str(message.get("account") or "").strip()
+                text = str(message.get("text") or "").strip().replace("\n", " ")
+                position = str(message.get("position") or "").strip()
+                added = int(message.get("added") or 0)
+                if len(account) > 8:
+                    account = account[:8] + "…"
+                if len(text) > 14:
+                    text = text[:14] + "…"
+                if text:
+                    head = f"{account}({position})" if position else account
+                    self.status_text = f"{head}-{added}篇:{text}"
                 self.dot_color = NSColor.colorWithCalibratedRed_green_blue_alpha_(
                     0.96, 0.62, 0.04, 1.0
                 )

@@ -9,6 +9,9 @@ OUT="$SRC/dist"
 CACHE_DIR="$SRC/.appbuild"
 APP="$CACHE_DIR/app/$APP_NAME.app"   # app 只是中间产物，dist 只保留 DMG
 RES="$APP/Contents/Resources"
+APP_VERSION="${APP_VERSION:-1.1}"
+APP_BUILD="${APP_BUILD:-4}"
+DMG_PATH="${DMG_PATH:-$OUT/$APP_NAME.dmg}"
 
 # python-build-standalone 镜像（npmmirror）
 RUNTIME_VER="cpython-3.12.16+20261201"
@@ -42,8 +45,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 	<key>CFBundleExecutable</key><string>$APP_NAME</string>
 	<key>CFBundleIconFile</key><string>AppIcon</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>CFBundleShortVersionString</key><string>1.1</string>
-	<key>CFBundleVersion</key><string>4</string>
+	<key>CFBundleShortVersionString</key><string>$APP_VERSION</string>
+	<key>CFBundleVersion</key><string>$APP_BUILD</string>
 	<key>LSUIElement</key><true/>
 	<key>NSHighResolutionCapable</key><true/>
 	<key>LSMinimumSystemVersion</key><string>12.0</string>
@@ -66,6 +69,9 @@ echo "[build] 复制项目代码 -> Contents/Resources/app"
 rsync -a \
   --exclude '.git' --exclude '__pycache__' --exclude '*.pyc' \
   --exclude '/data' --exclude 'venv' --exclude '.env' --exclude 'dist' \
+  --exclude 'wx.yaml' --exclude 'session.json' --exclude 'credentials.json' \
+  --exclude '*.p12' --exclude '*.pem' --exclude '*.key' \
+  --exclude '*.csv' --exclude '*.jsonl' --exclude '*.sql' --exclude '*.sqlite' --exclude '*.sqlite3' \
   --exclude '.appbuild' --exclude '.idea' --exclude 'assets' --exclude 'images' \
   "$SRC/" "$RES/app/"
 # 悬浮头像素材是运行必需的
@@ -215,7 +221,11 @@ cat > "$DMG_STAGE/使用说明.txt" <<'README_DMG'
 5. 前置要求：本机安装并启动 Docker（MySQL 容器会自动拉起）
 6. 数据与备份位置：~/.wechat_crawler（MySQL 数据 / 每小时备份 / conf / 日志）
 README_DMG
-hdiutil create -volname "微信公众号" -srcfolder "$DMG_STAGE" \
-  -ov -format UDZO "$OUT/微信公众号.dmg" >/dev/null 2>&1 \
-  && echo "[build] DMG 已生成: $OUT/微信公众号.dmg" \
-  || echo "[build] DMG 打包失败"
+mkdir -p "$(dirname "$DMG_PATH")"
+if hdiutil create -volname "微信公众号" -srcfolder "$DMG_STAGE" \
+  -ov -format UDZO "$DMG_PATH" >/dev/null 2>&1; then
+  echo "[build] DMG 已生成: $DMG_PATH"
+else
+  echo "[build] DMG 打包失败: $DMG_PATH" >&2
+  exit 1
+fi

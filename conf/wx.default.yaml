@@ -14,6 +14,9 @@ WEREAD_STORE: mysql
 # 自动同步间隔（秒）
 SYNC_INTERVAL: 600
 
+# 全部公众号历史补完之后，每轮全量轮扫的间隔（秒）
+WEREAD_DONE_SYNC_INTERVAL: 7200
+
 # 翻页深度：0 表示一直翻到最后一页
 WEREAD_MAX_PAGES: 0
 
@@ -23,6 +26,11 @@ WEREAD_FULL: 1
 
 # 是否抓取正文（0 只存标题和链接，速度快）
 WEREAD_WITH_CONTENT: 0
+
+# 文章详情落盘开关：1 = 爬取时获取文章详情并保存到 WEREAD_CONTEXT_DIR（按账号分子目录，
+# 文件名 日期_review_id.html）；开启后即使 WEREAD_WITH_CONTENT=0 也会逐篇抓详情，速度变慢
+WEREAD_SAVE_CONTEXT: 1
+WEREAD_CONTEXT_DIR: ~/.wechat_crawler/context
 
 # 单次新增上限（篇），0 为不限
 WEREAD_MAX_NEW: 0
@@ -41,7 +49,7 @@ WEREAD_AUTO_CAPTCHA: 1
 # deepseek = DeepSeek 或其他 OpenAI 兼容云端视觉接口
 # ollama   = 本机 Ollama 视觉模型（需先 ollama pull，例如 qwen3-vl:4b）
 # manual   = 不调用任何视觉模型，人工选图，脚本负责点确定
-WEREAD_VISION_PROVIDER: manual
+WEREAD_VISION_PROVIDER: deepseek
 
 # DeepSeek / 通用 OpenAI 兼容接口；旧 WEREAD_VISION_* 继续兼容。
 # 也可使用 WEREAD_DEEPSEEK_API_KEY / BASE_URL / MODEL 单独配置。

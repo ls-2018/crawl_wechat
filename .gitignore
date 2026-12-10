@@ -17,3 +17,9 @@ build
 .eggs
 .env
 .appbuild/
+
+# 本地筛选/导出的文章数据（避免误提交到公开仓库）
+/duplicate_read_candidates.csv
+/unread_no_value_candidates.csv
+/unread_nontech_candidates.csv
+/unread_content.jsonl

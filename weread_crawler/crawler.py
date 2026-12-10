@@ -1,10 +1,13 @@
 import fcntl
+import hashlib
 import os
 import random
+import re
 import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -85,6 +88,109 @@ class Crawler:
         # 当前正在爬的公众号名，触发风控时供自动导航搜索定位
         self.current_account = None
         self._link_fetcher = None
+        self._on_article = None
+        self._art_position = ""
+        self._art_added = 0
+
+    _CONTEXT_TMPL = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>{title}</title>
+<style>
+  body {{ margin:0; background:#f6f7f9; color:#262626;
+    font-family:-apple-system,BlinkMacSystemFont,"Helvetica Neue","PingFang SC","Microsoft YaHei",sans-serif; }}
+  .wrap {{ max-width:720px; margin:0 auto; padding:28px 16px 72px; }}
+  .card {{ background:#fff; border-radius:14px; padding:30px 28px 40px;
+    box-shadow:0 1px 4px rgba(0,0,0,.07); }}
+  h1 {{ font-size:22px; line-height:1.55; margin:0 0 12px; }}
+  .meta {{ font-size:13px; color:#8a8a8a; margin-bottom:24px;
+    padding-bottom:16px; border-bottom:1px solid #f0f0f0; }}
+  .meta span + span::before {{ content:"·"; margin:0 6px; color:#c9c9c9; }}
+  .meta a {{ color:#576b95; text-decoration:none; }}
+  .meta a:hover {{ text-decoration:underline; }}
+  .content {{ font-size:16px; line-height:1.8; overflow-wrap:break-word; }}
+  .content img {{ max-width:100%; height:auto; border-radius:6px; }}
+  .content p {{ margin:.85em 0; }}
+  .content pre,.content code {{ background:#f5f6f7; border-radius:6px; }}
+  .content pre {{ padding:12px 14px; overflow-x:auto; }}
+  .content blockquote {{ margin:1em 0; padding:.4em 1em;
+    border-left:3px solid #d9dbe0; background:#fafbfc; color:#5a5a5a; }}
+  @media (prefers-color-scheme: dark) {{ body {{ background:#17181a; }} }}
+</style>
+</head>
+<body><div class="wrap"><div class="card">
+<h1>{title}</h1>
+<div class="meta"><span>{account}</span><span>{date}</span>{link_html}</div>
+<div class="content">
+{body}
+</div>
+</div></div></body></html>
+"""
+
+    @staticmethod
+    def _localize_images(account_dir, html):
+        """把正文里的远程图片下载到 <账号>/images/，HTML 改为相对路径引用；
+        下载失败保留原远程地址。"""
+        def repl(m):
+            url = m.group(2)
+            if not url.startswith("http"):
+                return m.group(0)
+            try:
+                fmt = re.search(r"wx_fmt=(\w+)", url)
+                ext = (fmt.group(1).lower() if fmt else "")
+                if ext not in ("png", "jpg", "jpeg", "gif", "webp", "svg"):
+                    pm = re.search(r"\.(png|jpe?g|gif|webp)", url, re.I)
+                    ext = pm.group(1).lower() if pm else "jpg"
+                rel = f"images/{hashlib.md5(url.encode()).hexdigest()[:16]}.{ext}"
+                dst = account_dir / rel
+                if not dst.exists():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    req = urllib.request.Request(url, headers={
+                        "User-Agent": config.USER_AGENT})
+                    data = urllib.request.urlopen(req, timeout=20).read()
+                    if data:
+                        dst.write_bytes(data)
+                if dst.exists():
+                    return m.group(1) + rel + m.group(3)
+            except Exception:
+                pass
+            return m.group(0)
+        return re.sub(r'(<img[^>]*\bsrc=")([^"]+)(")', repl, html)
+
+    @classmethod
+    def _save_context(cls, account_title, item, content_html):
+        """文章详情落盘：CONTEXT_DIR/<账号>/<日期>_<review_id>.html（美观模板），已存在则跳过。"""
+        try:
+            safe = re.sub(r'[\\/:*?"<>|\s]+', "_", account_title or "unknown").strip("_")[:60]
+            d = config.CONTEXT_DIR / (safe or "unknown")
+            d.mkdir(parents=True, exist_ok=True)
+            pt = item.get("publish_time")
+            date = time.strftime("%Y-%m-%d", time.localtime(pt)) if pt else ""
+            stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(pt)) if pt \
+                else time.strftime("%Y%m%d-%H%M%S")
+            safe_title = re.sub(r'[\\/:*?"<>|\s]+', "_",
+                                (item.get("title") or "untitled")).strip("_")[:80] or "untitled"
+            fn = d / f"{safe_title}_{stamp}.html"
+            if fn.exists():
+                return
+            esc = lambda s: (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            url = item.get("url") or ""
+            link_html = (
+                f'<span><a href="{esc(url)}" target="_blank">阅读原文</a></span>'
+                if url.startswith("http") else "")
+            # 微信正文图片是懒加载 data-src，本地打开需转成 src 才能显示
+            body_html = re.sub(r"\bdata-src=", "src=", content_html)
+            body_html = cls._localize_images(d, body_html)
+            fn.write_text(cls._CONTEXT_TMPL.format(
+                title=esc(item.get("title") or "(未取到标题)"),
+                account=esc(account_title), date=date,
+                link_html=link_html, body=body_html),
+                encoding="utf-8")
+        except Exception as exc:
+            _log(f"    文章详情落盘失败 {item.get('review_id')}: {exc}")
 
     def _human_touch(self):
         """偶发干扰行为：像人切换页面一样访问一次书架页，
@@ -111,8 +217,9 @@ class Crawler:
 
     def sync(self, account_filter=None, max_pages=None, with_content=True, full=False,
              interactive=False, max_new_articles=None, on_progress=None,
-             defer_check=None):
+             defer_check=None, on_article=None):
         max_pages = config.DEFAULT_MAX_PAGES if max_pages is None else max_pages
+        self._on_article = on_article
         budget = {
             "remaining": max_new_articles or 0,
             "limited": bool(max_new_articles),
@@ -312,9 +419,12 @@ class Crawler:
         backfilled, backfill_offset = self.store.backfill_state(book_id)
         account_new = {"count": 0}
         last_review_id = None
+        self._art_position = position
+        self._art_added = 0
 
         def on_pass_new(n, last_id=None):
             account_new["count"] += n
+            self._art_added = account_new["count"]
             nonlocal last_review_id
             if last_id and not last_review_id:
                 last_review_id = last_id
@@ -400,14 +510,25 @@ class Crawler:
                     first_review_id = first_review_id or item["review_id"]
                     if item["review_id"] in existing:
                         continue
-                    if with_content:
+                    if self._on_article is not None:
+                        try:
+                            # 新增数实时化：整页批量入库前先算上本页已收集待入库的
+                            self._on_article(title, item.get("title") or "",
+                                             self._art_position,
+                                             self._art_added + len(new_items))
+                        except Exception:
+                            pass
+                    if with_content or config.SAVE_CONTEXT:
                         try:
                             content_html, link = self.client.article_content_with_link(
                                 item["review_id"]
                             )
-                            item["content_html"] = content_html
+                            if with_content:
+                                item["content_html"] = content_html
                             if link:
                                 item["url"] = link
+                            if config.SAVE_CONTEXT and content_html:
+                                self._save_context(title, item, content_html)
                         except RiskControl:
                             raise
                         except Exception as exc:
@@ -415,7 +536,7 @@ class Crawler:
                         self._sleep(self.content_interval, "正文缓冲")
                     new_items.append(item)
                 # 入库前并发预取真实链接（正文页 og:url），标题与链接合一行打印
-                if new_items and self.link_workers > 0 and not with_content:
+                if new_items and self.link_workers > 0 and not (with_content or config.SAVE_CONTEXT):
                     if self._link_fetcher is None:
                         self._link_fetcher = _LinkFetcher(self.link_workers)
                     links = self._link_fetcher.fetch_many(
