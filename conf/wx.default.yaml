@@ -32,6 +32,9 @@ WEREAD_WITH_CONTENT: 0
 WEREAD_SAVE_CONTEXT: 1
 WEREAD_CONTEXT_DIR: ~/.wechat_crawler/context
 
+# 正文缓冲基础间隔（秒）：每篇详情之间的等待，默认 3.5；调小提速，过小易触发 -2014 风控
+WEREAD_CONTENT_INTERVAL: 0
+
 # 单次新增上限（篇），0 为不限
 WEREAD_MAX_NEW: 0
 
