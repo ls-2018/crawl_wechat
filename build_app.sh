@@ -79,7 +79,11 @@ mkdir -p "$RES/app/assets"
 cp "$SRC/assets/luo_xiaohei_sprite.png" "$RES/app/assets/" 2>/dev/null || true
 
 echo "[build] 安装依赖进内嵌运行时"
-"$PY" -m pip install --no-cache-dir --quiet -r "$SRC/requirements.txt"
+# 清华镜像偶发抖动会报 "from versions: none"，失败时回退官方 PyPI 重试
+"$PY" -m pip install --no-cache-dir --quiet -r "$SRC/requirements.txt" \
+    || "$PY" -m pip install --no-cache-dir --quiet \
+        --index-url https://pypi.org/simple -r "$SRC/requirements.txt" \
+    || { echo "[build] 依赖安装失败（镜像与官方源均不可达），请检查网络后重试"; exit 1; }
 "$PY" -m pip install --no-cache-dir --quiet --upgrade pip >/dev/null 2>&1 || true
 
 # ---------- 2.5 生成应用图标（罗小黑奔跑帧 + 浅色圆角底） ----------
