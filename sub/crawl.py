@@ -45,6 +45,16 @@ def _in_quiet_hours(now=None):
     return now >= QUIET_START or now < QUIET_END
 
 
+def _display_asleep():
+    """主显示器是否休眠/黑屏。休眠时窗口截图和点击必然失败，视同隐藏，
+    否则求解线程会对着锁屏反复截图空转。"""
+    try:
+        from Quartz import CGDisplayIsAsleep, CGMainDisplayID
+        return bool(CGDisplayIsAsleep(CGMainDisplayID()))
+    except Exception:
+        return False
+
+
 def _open_weread():
     """确保微信读书运行；已运行时不调用 open，避免抢走前台焦点。
 
@@ -97,6 +107,8 @@ class Crawl:
         self._deferred_until = {}
         # 自动关注：进行中的 (book_id, 新名字) 集合，防同轮重复
         self._following = set()
+        # 程序启动时默认不爬取：等待用户在悬浮条/Web 点「立即同步」后再开始
+        self.paused = True
 
     def _status(self, message):
         if self.status_queue is None:
@@ -108,6 +120,19 @@ class Crawl:
 
     def run(self):
         while True:
+            # 启动默认暂停：阻塞等待「立即同步」唤醒，不发送任何请求
+            if self.paused:
+                print("[sync] 爬虫待命：点击悬浮条「立即同步」开始爬取", flush=True)
+                self._status("爬虫未启动：点击「立即同步」开始")
+                if self.wake_event is not None:
+                    self.wake_event.wait()
+                    self.wake_event.clear()
+                else:
+                    while self.paused:
+                        time.sleep(300)
+                self.paused = False
+                print("[sync] 收到启动指令，开始爬取", flush=True)
+                continue
             # 深夜安静时段：暂停爬取，模拟人类作息
             if _in_quiet_hours():
                 print(f"[sync] 深夜休息（安静时段 {QUIET_START}~{QUIET_END} 点），"
@@ -228,12 +253,13 @@ class Crawl:
                 hidden = _find_weread_window_number(onscreen_only=True) is None
             except Exception:
                 hidden = False
+            if not hidden and _display_asleep():
+                hidden = True
             if hidden:
                 # 用户策略（2026-12-08 确认）：保持最小化、绝不弹窗；
                 # 触发风控时发 macOS 通知提醒手动验证。期间每 15s 检测
                 # 窗口是否恢复可见（用户已打开并验证则立即继续），
                 # 每 10 分钟重试一次接口探测风控是否自然解除。
-                import threading
                 self._hidden_global_hits += 1
                 now_ts = time.time()
                 if now_ts - getattr(self, "_hidden_notified_at", 0) > 600:
@@ -241,8 +267,8 @@ class Crawl:
                     try:
                         subprocess.run(
                             ["osascript", "-e",
-                             'display notification "请打开微信读书窗口并完成验证码，'
-                             '之后自动续爬" with title "公众号爬虫触发风控"'],
+                             'display notification "请唤醒屏幕并打开微信读书窗口'
+                             '完成验证码，之后自动续爬" with title "公众号爬虫触发风控"'],
                             check=False, timeout=10,
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
@@ -251,7 +277,7 @@ class Crawl:
                               flush=True)
                     except Exception as exc:
                         print(f"[sync] 系统通知发送失败：{exc}", flush=True)
-                print("[sync] 微信读书处于最小化：跳过 UI 导航和识图，"
+                print("[sync] 微信读书最小化或屏幕休眠：跳过 UI 导航和识图，"
                       "10 分钟后重试接口；窗口恢复可见会立即继续", flush=True)
                 retry = self.wake_event
                 self._solving = True  # 防止唤醒前重复启动多个隐藏退避线程
@@ -268,7 +294,9 @@ class Crawl:
                         time.sleep(15)
                         try:
                             from sub.weread_ui import _find_weread_window_number
-                            if _find_weread_window_number(onscreen_only=True) is not None:
+                            if (_find_weread_window_number(
+                                    onscreen_only=True) is not None
+                                    and not _display_asleep()):
                                 print("[sync] 检测到微信读书窗口恢复可见，"
                                       "提前结束隐藏退避", flush=True)
                                 break
@@ -334,7 +362,6 @@ class Crawl:
                             time.sleep(delay)
                             wake.set()
 
-                        import threading
                         threading.Thread(target=_later, daemon=True).start()
                     elif defer and wake is not None:
                         # 短暂暂停后重新进入同步：被延后的账号会跳过，
@@ -363,7 +390,6 @@ class Crawl:
                               flush=True)
                         retry = self.wake_event
 
-                        import threading
                         def _later():
                             time.sleep(retry_interval)
                             retry.set()
@@ -379,8 +405,6 @@ class Crawl:
                 print(f"[sync] 自动作答不可用：{exc}", flush=True)
         else:
             # 未启用自动求解：定时唤醒重试（期间不发请求）
-            import threading
-
             def _later():
                 time.sleep(RISK_RETRY_INTERVAL)
                 if self.wake_event is not None:

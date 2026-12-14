@@ -1,6 +1,8 @@
 import math
 import os
 import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
 
@@ -43,8 +45,8 @@ from AppKit import (
 from Foundation import NSString, NSTimer
 
 COLLAPSED = 144
-EXPANDED_W = 340
-EXPANDED_H = 244
+EXPANDED_W = 360
+EXPANDED_H = 286
 PET_SIZE = 118
 PET_FRAMES = 12
 PET_FRAME_SECONDS = 0.08
@@ -131,6 +133,12 @@ class FloatingView(NSView):
     def syncNow_(self, sender):
         self.controller.sync_now()
 
+    def exportMp_(self, sender):
+        self.controller.export_mp()
+
+    def groupMp_(self, sender):
+        self.controller.group_mp()
+
     def quitApp_(self, sender):
         self.controller.quit_app()
 
@@ -204,7 +212,7 @@ class FloatingApp:
         self.icon_color = NSColor.colorWithCalibratedWhite_alpha_(0.96, 1.0)
         self.status_color = NSColor.colorWithCalibratedWhite_alpha_(0.82, 1.0)
         self.dot_color = NSColor.colorWithCalibratedWhite_alpha_(0.55, 1.0)
-        self.icon_scales = [1.0] * 4
+        self.icon_scales = [1.0] * 6
 
         self.text_shadow = NSShadow.alloc().init()
         self.text_shadow.setShadowColor_(
@@ -218,6 +226,10 @@ class FloatingApp:
             {"kind": "weread", "hint": "打开微信读书", "angle": 45, "action": self.open_weread},
             {"kind": "sync", "hint": "立即同步", "angle": 225, "action": self.sync_now},
             {"kind": "close", "hint": "退出", "angle": 315, "action": self.quit_app},
+            {"kind": "export", "hint": "导出微信公众号清单", "angle": 180,
+             "action": self.export_mp},
+            {"kind": "group", "hint": "整理公众号分组", "angle": 0,
+             "action": self.group_mp},
         ]
 
         width, height = COLLAPSED, COLLAPSED
@@ -285,6 +297,8 @@ class FloatingApp:
         add("打开 Web 页面", "openWeb:")
         add("打开微信读书", "openWeRead:")
         add("立即同步", "syncNow:")
+        add("导出微信公众号清单", "exportMp:")
+        add("整理公众号分组", "groupMp:")
         menu.addItem_(NSMenuItem.separatorItem())
         add("退出", "quitApp:")
         return menu
@@ -551,6 +565,26 @@ class FloatingApp:
             spine.stroke()
             NSGraphicsContext.restoreGraphicsState()
             return
+        elif kind == "export":
+            # 导出造型：向下箭头落入托盘（download 图标）
+            path.moveToPoint_(NSMakePoint(cx, cy + 6.8 * s))
+            path.lineToPoint_(NSMakePoint(cx, cy - 2.4 * s))
+            path.moveToPoint_(NSMakePoint(cx - 3.6 * s, cy + 1.2 * s))
+            path.lineToPoint_(NSMakePoint(cx, cy - 2.4 * s))
+            path.lineToPoint_(NSMakePoint(cx + 3.6 * s, cy + 1.2 * s))
+            path.moveToPoint_(NSMakePoint(cx - 6.4 * s, cy - 3.6 * s))
+            path.lineToPoint_(NSMakePoint(cx - 6.4 * s, cy - 6.8 * s))
+            path.lineToPoint_(NSMakePoint(cx + 6.4 * s, cy - 6.8 * s))
+            path.lineToPoint_(NSMakePoint(cx + 6.4 * s, cy - 3.6 * s))
+        elif kind == "group":
+            # 分组造型：文件夹
+            path.moveToPoint_(NSMakePoint(cx - 7.0 * s, cy - 5.4 * s))
+            path.lineToPoint_(NSMakePoint(cx - 7.0 * s, cy + 4.6 * s))
+            path.lineToPoint_(NSMakePoint(cx - 1.6 * s, cy + 4.6 * s))
+            path.lineToPoint_(NSMakePoint(cx + 0.4 * s, cy + 2.4 * s))
+            path.lineToPoint_(NSMakePoint(cx + 7.0 * s, cy + 2.4 * s))
+            path.lineToPoint_(NSMakePoint(cx + 7.0 * s, cy - 5.4 * s))
+            path.closePath()
         else:
             path.moveToPoint_(NSMakePoint(cx - 5.4 * s, cy - 5.4 * s))
             path.lineToPoint_(NSMakePoint(cx + 5.4 * s, cy + 5.4 * s))
@@ -801,12 +835,112 @@ class FloatingApp:
         self.status_text = "如遇校验请在微信读书中完成"
 
     def sync_now(self):
+        print("[floating] 已点击「立即同步」，唤醒信号已发送", flush=True)
         self.wake_event.set()
         self.status_text = "等待同步…"
         self.dot_color = NSColor.colorWithCalibratedRed_green_blue_alpha_(
             0.96, 0.62, 0.04, 1.0
         )
         self.view.setNeedsDisplay_(True)
+
+    def export_mp(self):
+        """后台执行 export_mp.sh：导出公众号清单（会短暂重启微信）。"""
+        if getattr(self, "_exporting", False):
+            self.status_text = "导出微信公众号清单进行中…"
+            return
+        if getattr(self, "_grouping", False):
+            _notify("正在整理公众号分组", "请等待本次整理完成", "")
+            return
+        script = Path(__file__).resolve().parent.parent / "export_mp.sh"
+        if not script.exists():
+            _notify("导出脚本缺失", str(script), "")
+            return
+        self._exporting = True
+        self.status_text = "导出微信公众号清单中…（会重启微信）"
+        self.view.setNeedsDisplay_(True)
+
+        def _run():
+            logf = Path.home() / ".wechat_crawler" / "logs" / "export_mp.log"
+            try:
+                logf.parent.mkdir(parents=True, exist_ok=True)
+                # stdout 直接落日志文件（非 tty 时脚本内也不起 tee），
+                # 无管道 → 无缓冲丢失/解码崩溃/fd 交错问题
+                with open(logf, "ab") as lf:
+                    r = subprocess.run(["bash", str(script)],
+                                       cwd=str(script.parent),
+                                       stdout=lf, stderr=subprocess.STDOUT,
+                                       stdin=subprocess.DEVNULL, timeout=1800)
+                if r.returncode == 0:
+                    _notify("微信公众号清单已导出",
+                            "清单见 ~/.wechat_crawler/wx/，日志见 logs/export_mp.log",
+                            "悬停头像查看操作")
+                else:
+                    tail = logf.read_bytes()[-400:].decode("utf-8", "replace")
+                    _notify("导出微信公众号清单失败", tail.strip()[-200:], "")
+            except Exception as exc:
+                _notify("导出微信公众号清单失败", str(exc)[:200], "")
+            finally:
+                self._exporting = False
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def group_mp(self):
+        """后台执行 group_mp.py：把书架公众号整理到配置的分组。"""
+        if getattr(self, "_grouping", False):
+            self.status_text = "整理公众号分组进行中…"
+            return
+        if getattr(self, "_exporting", False):
+            _notify("正在导出公众号清单", "请等导出结束后再整理分组", "")
+            return
+        script = Path(__file__).resolve().parent.parent / "wx_mp" / "group_mp.py"
+        if not script.exists():
+            _notify("分组脚本缺失", str(script), "")
+            return
+        self._grouping = True
+        self.status_text = "整理公众号分组中…"
+        self.view.setNeedsDisplay_(True)
+
+        def _run():
+            logf = Path.home() / ".wechat_crawler" / "logs" / "group_mp.log"
+            try:
+                logf.parent.mkdir(parents=True, exist_ok=True)
+                start_pos = logf.stat().st_size if logf.exists() else 0
+                env = os.environ.copy()
+                env.pop("WEREAD_LAUNCH", None)
+                with open(logf, "ab") as lf:
+                    lf.write(f"\n===== {time.strftime('%F %T')} 手动整理 =====\n".encode())
+                    lf.flush()
+                    r = subprocess.run(
+                        [sys.executable, str(script)],
+                        cwd=str(script.parent.parent), env=env,
+                        stdout=lf, stderr=subprocess.STDOUT,
+                        stdin=subprocess.DEVNULL, timeout=900)
+                with open(logf, "rb") as rf:
+                    rf.seek(start_pos)
+                    text = rf.read(200000).decode("utf-8", "replace")
+                import re
+                m = re.findall(r"结果：新入「(.+?)」(\d+) 个，剩余 (\d+) 个", text)
+                if r.returncode == 0 and m:
+                    group, moved, left = m[-1]
+                    _notify("公众号分组整理完成",
+                            f"新入「{group}」{moved} 个，剩余 {left} 个",
+                            "日志见 logs/group_mp.log")
+                    self.status_text = f"分组整理完成：新入 {moved} 个"
+                elif r.returncode == 0:
+                    _notify("公众号分组无需整理", "没有需要移动的公众号", "")
+                    self.status_text = "公众号均已在目标分组"
+                else:
+                    tail = text[-500:].strip().splitlines()
+                    _notify("公众号分组整理失败",
+                            (tail[-1] if tail else f"退出码 {r.returncode}")[:200], "")
+                    self.status_text = "公众号分组整理失败"
+            except Exception as exc:
+                _notify("公众号分组整理失败", str(exc)[:200], "")
+                self.status_text = "公众号分组整理失败"
+            finally:
+                self._grouping = False
+
+        threading.Thread(target=_run, daemon=True).start()
 
     def quit_app(self):
         for process in self.processes:

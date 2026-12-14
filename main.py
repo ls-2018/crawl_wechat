@@ -48,27 +48,60 @@ MYSQL_CONTAINER = "crawl-wechat-mysql"
 
 
 def ensure_mysql_container():
-    """程序启动时自动安装/启动 MySQL 容器（docker compose）。"""
-    compose = os.getenv("WEREAD_COMPOSE_FILE", "")
-    if not compose or not os.path.exists(compose):
-        return
-    # Finder/Dock 启动的 app PATH 很短，docker 需要按绝对路径探测
+    """程序启动/恢复时确保 MySQL 容器运行（先修 init.sql，再 start，坏则重建）。"""
     from weread_crawler.backup import find_docker
+    from weread_crawler.init_sql import ensure_init_sql
 
-    docker = find_docker()
+    # init.sql 是容器绑定挂载源；缺失时 Docker 会补建成目录导致起不来
+    if not ensure_init_sql():
+        return
     try:
-        result = subprocess.run(
+        docker = find_docker()
+    except Exception:
+        print("[main] 未检测到 docker，跳过容器自动启动", flush=True)
+        return
+    try:
+        running = subprocess.run(
             [docker, "ps", "--format", "{{.Names}}"],
             capture_output=True, text=True, timeout=10,
-        )
-        if MYSQL_CONTAINER in result.stdout.split():
+        ).stdout.split()
+        if MYSQL_CONTAINER in running:
             return
-        print("[main] MySQL 容器未运行，自动安装启动（docker compose up -d）…",
-              flush=True)
-        subprocess.run(
-            [docker, "compose", "-f", compose, "up", "-d"],
-            check=False, timeout=180,
-        )
+        existing = subprocess.run(
+            [docker, "ps", "-a", "--format", "{{.Names}}"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout.split()
+        if MYSQL_CONTAINER in existing:
+            r = subprocess.run([docker, "start", MYSQL_CONTAINER],
+                               capture_output=True, text=True, timeout=60)
+            if r.returncode == 0:
+                return
+            # 挂载损坏（如 init.sql 曾变目录）等：删容器重建，数据目录在磁盘上不受影响
+            print(f"[main] 容器启动失败（{r.stderr.strip()[:120]}），重建容器…",
+                  flush=True)
+            subprocess.run([docker, "rm", "-f", MYSQL_CONTAINER],
+                           capture_output=True, timeout=30)
+        compose = os.getenv("WEREAD_COMPOSE_FILE", "")
+        if compose and os.path.exists(compose):
+            print("[main] MySQL 容器未运行，自动启动（docker compose up -d）…",
+                  flush=True)
+            subprocess.run([docker, "compose", "-f", compose, "up", "-d"],
+                           check=False, timeout=180)
+        else:
+            print("[main] 无 compose 文件，用 docker run 创建容器…", flush=True)
+            data_dir = os.path.expanduser("~/.wechat_crawler/mysql")
+            os.makedirs(data_dir, exist_ok=True)
+            subprocess.run(
+                [docker, "run", "-d", "--name", MYSQL_CONTAINER,
+                 "-p", "37189:3306",
+                 "-e", "MYSQL_ROOT_PASSWORD=wechat123",
+                 "-e", "MYSQL_DATABASE=wechat_query",
+                 "-v", f"{os.path.expanduser('~/.wechat_crawler/conf')}/init.sql:"
+                       "/docker-entrypoint-initdb.d/01-schema.sql:ro",
+                 "-v", f"{data_dir}:/var/lib/mysql",
+                 "mysql:8", "--default-authentication-plugin=mysql_native_password"],
+                check=False, timeout=300,
+            )
     except FileNotFoundError:
         print("[main] 未检测到 docker，跳过容器自动启动", flush=True)
     except Exception as exc:
@@ -263,10 +296,7 @@ if __name__ == "__main__":
         import json
         from pathlib import Path
 
-        from Quartz import (
-            CGPreflightScreenCaptureAccess,
-            CGRequestScreenCaptureAccess,
-        )
+        from Quartz import CGPreflightScreenCaptureAccess
 
         from ApplicationServices import AXIsProcessTrusted
 
@@ -277,8 +307,9 @@ if __name__ == "__main__":
         except Exception:
             tcc_state = {}
 
-        def _notify_open(message: str, pane: str, legacy_pane: str, key: str):
-            """首次缺权限时弹通知+打开设置页；之后只记日志。"""
+        def _notify_open(message: str, pane: str, legacy_pane: str, key: str,
+                         open_pane: bool = True):
+            """首次缺权限时弹通知（可选打开设置页）；之后只记日志。"""
             if tcc_state.get(key):
                 return
             subprocess.run(
@@ -286,9 +317,10 @@ if __name__ == "__main__":
                  f'display notification "{message}" with title "微信公众号"'],
                 check=False,
             )
-            opened = subprocess.run(["open", pane], capture_output=True)
-            if opened.returncode != 0:
-                subprocess.run(["open", legacy_pane], capture_output=True)
+            if open_pane:
+                opened = subprocess.run(["open", pane], capture_output=True)
+                if opened.returncode != 0:
+                    subprocess.run(["open", legacy_pane], capture_output=True)
             tcc_state[key] = time.time()
             try:
                 state_path.write_text(json.dumps(tcc_state))
@@ -307,16 +339,19 @@ if __name__ == "__main__":
                 "ax_prompted",
             )
         if not CGPreflightScreenCaptureAccess():
-            CGRequestScreenCaptureAccess()  # 触发系统授权弹窗
-            print("[main] 缺少屏幕录制权限：请在 系统设置 → 隐私与安全性 → "
-                  "屏幕录制 中勾选本应用（验证码截图识别需要）", flush=True)
+            # 不调用 CGRequestScreenCaptureAccess：签名变化后它可能反复弹
+            # 系统授权框。截图模块还会做 60 秒冷却并直接跳过。
+            print("[main] 缺少屏幕录制权限：验证码截图识别将跳过；"
+                  "如需使用，请在 系统设置 → 隐私与安全性 → 屏幕录制 "
+                  "中勾选本应用后重启（不会反复弹窗）", flush=True)
             _notify_open(
-                "请在 系统设置→隐私与安全性→屏幕录制 中勾选本应用",
+                "屏幕录制未授权：已跳过截图识别；需要时可在系统设置中手动授权",
                 "x-apple.systempreferences:com.apple.settings.privacy"
                 "?Privacy_ScreenCapture",
                 "x-apple.systempreferences:com.apple.preference.security"
                 "?Privacy_ScreenCapture",
                 "sc_prompted",
+                open_pane=False,
             )
     except ImportError:
         pass

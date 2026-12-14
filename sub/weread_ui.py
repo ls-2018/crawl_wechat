@@ -435,6 +435,40 @@ def _ensure_weread_window():
     return False
 
 
+_SCREEN_AUTH_DISABLED_UNTIL = 0.0
+_SCREEN_WARNED = False
+
+
+def screen_capture_authorized(force=False):
+    """屏幕录制权限检测；未授权时进入 60 秒冷却，避免反复拉起系统弹窗。
+
+    CGPreflightScreenCaptureAccess 只检测、不请求。绝不在每次截图失败后
+    调用 CGRequestScreenCaptureAccess / screencapture：ad-hoc 重打包后
+    TCC 身份变化，重复失败会让系统授权框每隔几秒弹一次。
+    """
+    global _SCREEN_AUTH_DISABLED_UNTIL, _SCREEN_WARNED
+    now = time.monotonic()
+    if not force and now < _SCREEN_AUTH_DISABLED_UNTIL:
+        return False
+    try:
+        from Quartz import CGPreflightScreenCaptureAccess
+        allowed = bool(CGPreflightScreenCaptureAccess())
+    except Exception:
+        # 非 macOS / Quartz 不可用时不改变原有截图行为
+        return True
+    if not allowed:
+        _SCREEN_AUTH_DISABLED_UNTIL = now + 60.0
+        if not _SCREEN_WARNED:
+            _SCREEN_WARNED = True
+            print("[weread-ui] 未获得屏幕录制权限：跳过截图识别，"
+                  "不会反复弹出授权请求；如需验证码识图，"
+                  "请在 系统设置→隐私与安全性→屏幕录制 中授权后重启 app",
+                  flush=True)
+    else:
+        _SCREEN_AUTH_DISABLED_UNTIL = 0.0
+    return allowed
+
+
 def screenshot_weread(path=None):
     """按主窗口 ID 直接截图，保存为 PNG，返回文件路径；失败返回 None。
 
@@ -443,6 +477,8 @@ def screenshot_weread(path=None):
     应用。只有窗口列表里完全没有主窗口（被关闭/进程退出）时才后台
     重开。需要屏幕录制权限。
     """
+    if not screen_capture_authorized():
+        return None
     window_id = _find_weread_window_number()
     if window_id is None:
         # 可能是窗口被关闭或进程退出；open -g 后台重开，不抢焦点。

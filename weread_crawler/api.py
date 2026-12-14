@@ -11,7 +11,7 @@ from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
 from . import config, errors
-from .errors import AuthExpired, WeReadError, raise_for_payload
+from .errors import AuthExpired, RiskControl, WeReadError, raise_for_payload
 
 MP_PREFIX = "MP_WXS_"
 

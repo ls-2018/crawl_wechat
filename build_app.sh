@@ -68,7 +68,7 @@ PY="$RES/runtime/bin/python3.12"
 echo "[build] 复制项目代码 -> Contents/Resources/app"
 rsync -a \
   --exclude '.git' --exclude '__pycache__' --exclude '*.pyc' \
-  --exclude '/data' --exclude 'venv' --exclude '.env' --exclude 'dist' \
+  --exclude '/data' --exclude 'venv' --exclude '.venv' --exclude '.env' --exclude 'dist' \
   --exclude 'wx.yaml' --exclude 'session.json' --exclude 'credentials.json' \
   --exclude '*.p12' --exclude '*.pem' --exclude '*.key' \
   --exclude '*.csv' --exclude '*.jsonl' --exclude '*.sql' --exclude '*.sqlite' --exclude '*.sqlite3' \
@@ -132,8 +132,10 @@ import os
 import sys
 
 # multiprocessing spawn 的子进程（web/爬虫/资源跟踪器）也继承 WEREAD_LAUNCH，
-# 但它们以 python -c 启动（argv[0] == '-c'）——绝不能在这里再执行 main.py，
-# 否则子进程会撞单实例锁直接退出，导致 Web 和爬虫静默死亡。
+# 但它们以 python -c 启动（argv[0] == '-c'）；登录态失效时的独立登录子进程
+# 以 python -m weread_crawler login 启动（argv[0] == '-m'）——这两类都绝不能
+# 在这里再执行 main.py，否则子进程会撞单实例锁直接退出，
+# 导致 Web/爬虫静默死亡、独立登录永远无法完成。
 if os.getenv("WEREAD_LAUNCH") == "1":
     base = sys.prefix                       # Contents/MacOS（lib 符号链接所在层）
     # 布局 A：runtime/bin 启动 -> prefix=runtime -> app 在 Resources/app
@@ -142,15 +144,20 @@ if os.getenv("WEREAD_LAUNCH") == "1":
     if not os.path.isdir(app_dir):
         app_dir = os.path.join(os.path.dirname(base), "Resources", "app")
     sys.path.insert(0, app_dir)
-    if sys.argv[0] == "-c":
-        # multiprocessing spawn 子进程：日志 fd 已继承，只装时间戳包装，
+    if sys.argv[0] in ("-c", "-m"):
+        # spawn/-m 子进程：日志 fd 已继承，只装时间戳包装，
         # 绝不执行 main.py（会撞单实例锁导致 Web/爬虫静默死亡）
         try:
             from weread_crawler.logstamp import install
             install()
         except Exception:
             pass
-    else:
+    elif sys.argv[0] == "" or os.path.abspath(sys.argv[0]) == os.path.abspath(sys.executable):
+        # launcher 直启才引导 main.py：无脚本参数时 CPython 把 argv[0]
+        # 置为空串（open 启动即此情形），shell 全路径直启则等于
+        # sys.executable，两种都要认。否则一律视为普通脚本运行
+        # （如 export_mp.sh 调 python xxx.py），绝不能 dup2/exec——
+        # 不然脚本被 main.py 顶掉、撞单实例锁静默退出。
         log_dir = os.path.expanduser("~/.wechat_crawler/logs")
         os.makedirs(log_dir, exist_ok=True)
         log = open(os.path.join(log_dir, "app.log"), "ab", buffering=0)
@@ -197,9 +204,10 @@ if ! security find-identity -v -p codesigning 2>/dev/null | grep -q "$IDENTITY";
   rm -f "$CERT_DIR/identity.p12"
 fi
 if ! SIGN_ERR=$(codesign --force --deep --sign "$IDENTITY" "$APP" 2>&1); then
-  echo "[build] 自签证书签名失败：$SIGN_ERR"
-  echo "[build] 退回 ad-hoc 签名"
-  codesign --force --deep -s - "$APP"
+  echo "[build] 固定证书签名失败：$SIGN_ERR"
+  echo "[build] 为避免每次重打包后 TCC 权限失效，已停止打包。"
+  echo "[build] 请确认钥匙串中存在并允许 codesign 使用 $IDENTITY 后重试。"
+  exit 1
 fi
 # 注意：-dv 对自签证书不显示 Authority，必须 -dvvv 才能确认签名身份
 echo "[build] 签名: $(codesign -dvvv "$APP" 2>&1 | grep -m1 Authority || echo ad-hoc)"

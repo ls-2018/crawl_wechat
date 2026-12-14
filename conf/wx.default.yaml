@@ -82,6 +82,15 @@ WEREAD_LINK_WORKERS: 20
 # 同步结束后每批补录旧文章链接的条数，0 为不补
 WEREAD_LINK_REPAIR_BATCH: 200
 
+# 公众号自动归组：目标分组名（需已在微信读书中创建）
+WEREAD_MP_GROUP: 公众号
+# ungrouped=仅移动所有分组外的公众号；outside=目标组外全部（含其他分组）
+WEREAD_MP_GROUP_SCOPE: ungrouped
+# 1=导出清单后自动整理；0=只允许手动按钮/命令整理
+WEREAD_MP_AUTO_GROUP: 1
+# 每批移动数量
+WEREAD_MP_GROUP_CHUNK: 20
+
 # 数据库备份目录与周期（打包部署时数据落在 ~/.wechat_crawler）
 WEREAD_BACKUP_DIR: ~/.wechat_crawler/data
 WEREAD_BACKUP_INTERVAL: 3600

@@ -123,6 +123,11 @@ class Store:
             "SELECT round_started_at FROM sync_state WHERE id=1"
         ).fetchone()
         started = int(row["round_started_at"] or 0) if row else 0
+        # 与 MySQL 后端一致：超过 24h 的中断轮次不再用于跳过老号增量。
+        if started > 0 and now - started > 86400:
+            print(f"[store] 上次同步轮次已陈旧（{now - started} 秒），"
+                  "开始新一轮并重新检查所有公众号", flush=True)
+            started = 0
         if started <= 0:
             started = now
             self.db.execute(

@@ -8,51 +8,7 @@ import pymysql.cursors
 
 from . import config
 from .api import strip_html
-
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS `article_info` (
-    `id`            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-    `aid`           VARCHAR(255)    DEFAULT NULL,
-    `fakeid`        VARCHAR(255)    DEFAULT NULL,
-    `account_name`  VARCHAR(255)    DEFAULT NULL,
-    `author_name`   VARCHAR(255)    DEFAULT NULL,
-    `title`         TEXT,
-    `create_time`   DATETIME        DEFAULT NULL,
-    `link`          VARCHAR(1024)   DEFAULT NULL,
-    `cover`         TEXT,
-    `digest`        TEXT,
-    `read_status`   TINYINT         NOT NULL DEFAULT 0,
-    `favorite`      TINYINT         NOT NULL DEFAULT 0,
-    `content_html`  LONGTEXT,
-    `content_text`  LONGTEXT,
-    `created_at`    DATETIME       DEFAULT NULL,
-    PRIMARY KEY (`id`),
-    UNIQUE KEY `uk_aid` (`aid`),
-    UNIQUE KEY `uk_link` (`link`(512)),
-    KEY `idx_account` (`account_name`),
-    KEY `idx_create_time` (`create_time`),
-    KEY `idx_read_fav` (`read_status`, `favorite`)
-) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
-
-CREATE TABLE IF NOT EXISTS `weread_accounts` (
-    `book_id`         VARCHAR(255) NOT NULL,
-    `title`           VARCHAR(255) NOT NULL,
-    `cover`           TEXT,
-    `article_count`   INT          NOT NULL DEFAULT 0,
-    `last_review_id`  VARCHAR(255) DEFAULT NULL,
-    `last_crawl_at`   BIGINT       DEFAULT NULL,
-    `last_error`      TEXT,
-    `backfilled`      TINYINT      NOT NULL DEFAULT 0,
-    `backfill_offset` INT          NOT NULL DEFAULT 0,
-    PRIMARY KEY (`book_id`)
-) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
-
-CREATE TABLE IF NOT EXISTS `weread_sync_state` (
-    `id`               TINYINT NOT NULL,
-    `round_started_at` BIGINT  NOT NULL DEFAULT 0,
-    PRIMARY KEY (`id`)
-) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
-"""
+from .init_sql import SCHEMA
 
 
 class MySqlStore:
@@ -179,6 +135,12 @@ class MySqlStore:
             )
             row = cursor.fetchone() or {}
             started = int(row.get("round_started_at") or 0)
+            # 中断超过 24 小时视为陈旧轮次：否则几天前已爬的老号会一直
+            # 被 last_crawl_at >= round_started_at 跳过，得不到增量检查。
+            if started > 0 and now - started > 86400:
+                print(f"[store] 上次同步轮次已陈旧（{now - started} 秒），"
+                      "开始新一轮并重新检查所有公众号", flush=True)
+                started = 0
             if started <= 0:
                 started = now
                 cursor.execute(

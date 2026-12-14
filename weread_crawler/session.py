@@ -1,10 +1,11 @@
 import json
 import os
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import requests
 
@@ -12,8 +13,10 @@ try:
     # curl_cffi 能完整模拟 Chrome 的 TLS/HTTP2 指纹（JA3），
     # 是 requests 做不到的反风控关键能力；缺失时自动退回 requests
     from curl_cffi import requests as impersonate_requests
+    from curl_cffi.const import CurlOpt
 except ImportError:
     impersonate_requests = None
+    CurlOpt = None
 
 from . import config, errors
 from .errors import AuthExpired, WeReadError, raise_for_payload
@@ -25,6 +28,33 @@ SECURITY_HEADERS = {
     "sec-ch-ua-platform": '"macOS"',
     "Sec-Fetch-Site": "same-origin",
 }
+
+# DNS 解析挂起防护：网络不稳时 macOS 的 getaddrinfo 可能冻结几十分钟
+# （2026-12-13 两次实测：15 分钟 / 63 分钟），期间 curl_cffi 的 perform
+# 占着 GIL，工作线程看门狗和整个进程一起卡死。对策：用可超时 kill 的
+# 子进程预先解析出 IP，经 CURLOPT_RESOLVE 注入，让 libcurl 完全跳过
+# getaddrinfo；后续 connect/read 都由 socket 事件驱动，TIMEOUT_MS 生效。
+RESOLVE_REFRESH = 600
+RESOLVE_RETRY = 60
+
+
+def _lookup_ipv4(host):
+    """独立子进程解析 IPv4，主进程 DNS 卡死时也不受牵连，超时即杀。"""
+    script = (
+        "import json,socket;"
+        f"ai=socket.getaddrinfo({host!r},443,type=socket.SOCK_STREAM);"
+        "print(json.dumps(sorted({a[4][0] for a in ai if ':' not in a[4][0]})))"
+    )
+    try:
+        out = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True, text=True, timeout=5,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            return json.loads(out.stdout)
+    except Exception:
+        pass
+    return []
 
 
 class WeReadSession:
@@ -56,6 +86,7 @@ class WeReadSession:
         )
         self.vid = ""
         self.cookies = {}
+        self._resolve_updated = 0.0
         self._load()
 
     # ---------- 持久化 ----------
@@ -101,6 +132,7 @@ class WeReadSession:
         if self.vid:
             self.cookies.setdefault("wr_vid", self.vid)
         self._apply_cookies()
+        self.save()
 
     def _sync_cookies(self):
         """把服务端 Set-Cookie 刷新的 wr_skey/wr_rt 同步回本地。"""
@@ -115,9 +147,48 @@ class WeReadSession:
             self.save()
 
     # ---------- 请求 ----------
+    # curl_cffi 的 timeout 对慢速涓流响应不生效（LOW_SPEED 只在 <1B/s 时中断），
+    # 实测有 900s+ 挂起。用工作线程 + join 做墙钟硬超时兜底。
+    HARD_TIMEOUT = 60
+
+    def _ensure_resolve(self):
+        """定期把 weread 域名解析结果钉进 CURLOPT_RESOLVE，绕开 getaddrinfo。"""
+        if impersonate_requests is None or CurlOpt is None:
+            return
+        opts = getattr(self.http, "curl_options", None)
+        if opts is None:
+            return
+        pinned = CurlOpt.RESOLVE in opts
+        interval = RESOLVE_REFRESH if pinned else RESOLVE_RETRY
+        now = time.time()
+        if now - self._resolve_updated < interval:
+            return
+        self._resolve_updated = now
+        host = urlparse(config.WEREAD_WEB_BASE).hostname
+        ips = _lookup_ipv4(host)
+        if ips:
+            opts[CurlOpt.RESOLVE] = [f"{host}:443:{ip}" for ip in ips]
+
     def request(self, method, url, **kwargs):
+        self._ensure_resolve()
         kwargs.setdefault("timeout", 30)
-        response = self.http.request(method, url, **kwargs)
+        box = {}
+
+        def _run():
+            try:
+                box["resp"] = self.http.request(method, url, **kwargs)
+            except BaseException as exc:  # noqa: BLE001 - 原样抛回主线程
+                box["err"] = exc
+
+        worker = threading.Thread(target=_run, daemon=True)
+        worker.start()
+        worker.join(self.HARD_TIMEOUT)
+        if worker.is_alive():
+            raise requests.RequestException(
+                f"请求超过硬超时 {self.HARD_TIMEOUT}s：{url}")
+        if "err" in box:
+            raise box["err"]
+        response = box["resp"]
         self._sync_cookies()
         return response
 
@@ -290,7 +361,9 @@ class WeReadSession:
             )
             if cancel is not None and cancel.is_set():
                 raise WeReadError("已取消登录")
-            cookies = {cookie.name: cookie.value for cookie in self.http.cookies}
+            # curl_cffi 的 cookies 直接迭代得到的是名字字符串而非 Cookie 对象，
+            # 统一用 items() 取 (name, value) 对，requests/curl_cffi 都兼容
+            cookies = dict(self.http.cookies.items())
             if vid:
                 cookies.setdefault("wr_vid", vid)
             self.set_cookies(cookies, vid=vid)
