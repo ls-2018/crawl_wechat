@@ -160,6 +160,11 @@ if os.getenv("WEREAD_LAUNCH") == "1":
         # 不然脚本被 main.py 顶掉、撞单实例锁静默退出。
         log_dir = os.path.expanduser("~/.wechat_crawler/logs")
         os.makedirs(log_dir, exist_ok=True)
+        try:
+            from weread_crawler.log_setup import rotate_file
+            rotate_file(os.path.join(log_dir, "app.log"))
+        except Exception:
+            pass
         log = open(os.path.join(log_dir, "app.log"), "ab", buffering=0)
         os.dup2(log.fileno(), 1)
         os.dup2(log.fileno(), 2)

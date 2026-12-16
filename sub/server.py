@@ -1,4 +1,5 @@
 import copy
+import logging
 import os.path
 import signal
 import threading
@@ -91,6 +92,14 @@ def index():
 @app.route('/health')
 def health():
     return {"status": "ok"}
+
+
+class _SkipHealthAccessLog(logging.Filter):
+    def filter(self, record):
+        return '"GET /health' not in record.getMessage()
+
+
+logging.getLogger("werkzeug").addFilter(_SkipHealthAccessLog())
 
 
 @app.route('/data')

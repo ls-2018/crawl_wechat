@@ -162,11 +162,12 @@ class TipView(NSView):
 
 
 class FloatingApp:
-    def __init__(self, status_queue, wake_event, processes, port):
+    def __init__(self, status_queue, wake_event, processes, port, owner=None):
         self.status_queue = status_queue
         self.wake_event = wake_event
         self.processes = processes
         self.port = port
+        self.owner = owner
 
         self.tick = 0.0
         self.progress = 0.0
@@ -836,6 +837,11 @@ class FloatingApp:
 
     def sync_now(self):
         print("[floating] 已点击「立即同步」，唤醒信号已发送", flush=True)
+        try:
+            from sub import runtime_state
+            runtime_state.mark_sync_requested("floating")
+        except Exception:
+            pass
         self.wake_event.set()
         self.status_text = "等待同步…"
         self.dot_color = NSColor.colorWithCalibratedRed_green_blue_alpha_(
@@ -943,18 +949,27 @@ class FloatingApp:
         threading.Thread(target=_run, daemon=True).start()
 
     def quit_app(self):
-        for process in self.processes:
-            if process.is_alive():
-                process.terminate()
-        for process in self.processes:
-            process.join(timeout=3)
+        owner = getattr(self, "owner", None)
+        if owner is not None and hasattr(owner, "_shutdown"):
+            # 与 SIGTERM 共用退出语义：清同步意图、写正常退出标记、回收子进程。
+            owner._shutdown()
+        else:
+            try:
+                from sub import runtime_state
+                runtime_state.clear_sync_requested()
+                runtime_state.mark_clean_quit()
+            except Exception:
+                pass
+            for process in self.processes:
+                if process.is_alive():
+                    process.terminate()
         self.app.terminate_(None)
 
 
-def run_floating(status_queue, wake_event, processes, port):
+def run_floating(status_queue, wake_event, processes, port, owner=None):
     """显示原生透明悬浮球；AppKit 不可用时返回 False。"""
     try:
-        app = FloatingApp(status_queue, wake_event, processes, port)
+        app = FloatingApp(status_queue, wake_event, processes, port, owner=owner)
     except Exception as exc:
         print(f"[floating] 无法启动悬浮窗：{exc}", flush=True)
         return False

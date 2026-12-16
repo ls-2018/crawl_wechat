@@ -342,6 +342,11 @@ def op_press_text(text, prefix="0", contains=""):
     ax, _ = _ax()
     if ax is None:
         return {"ok": False, "error": "weread window not found"}
+    win = _window(ax)
+    if win is None:
+        # 必须与“窗口存在但没有该文字”区分；否则上层会把窗口未水合
+        # 误判成找不到返回按钮，继续按旧坐标盲点。
+        return {"ok": False, "error": "no AX window"}
     hit = []
 
     def _walk(el, depth):
@@ -359,7 +364,7 @@ def op_press_text(text, prefix="0", contains=""):
         for child in (_attr(el, "AXChildren") or []):
             _walk(child, depth + 1)
 
-    _walk(_window(ax), 0)
+    _walk(win, 0)
     if not hit:
         return {"ok": False, "error": "not found"}
     value, el = hit[0]
@@ -383,6 +388,9 @@ def op_find_text(text, prefix="0", contains=""):
     ax, _ = _ax()
     if ax is None:
         return {"ok": False, "error": "weread window not found"}
+    win = _window(ax)
+    if win is None:
+        return {"ok": False, "error": "no AX window"}
     hit = []
 
     def _walk(el, depth):
@@ -399,14 +407,97 @@ def op_find_text(text, prefix="0", contains=""):
         for child in (_attr(el, "AXChildren") or []):
             _walk(child, depth + 1)
 
-    _walk(_window(ax), 0)
+    _walk(win, 0)
     if not hit:
         return {"ok": False, "error": "not found"}
     return {"ok": True, "match": hit[0]}
 
 
+_GROUP_CONTROL_NAMES = {
+    "返回", "返回按钮", "书架", "公众号", "选择", "修改分组",
+    "搜索", "搜索书城", "更多", "确定", "取消", "关闭",
+}
+
+
+def _group_account_name(value):
+    """只接受公众号网格里的账号按钮名称，不把通用控件当账号。"""
+    if not isinstance(value, str):
+        return None
+    name = value.strip()
+    if (not name or len(name) > 80 or name in _GROUP_CONTROL_NAMES
+            or name.startswith(("返回", "搜索", "修改分组", "选择"))):
+        return None
+    if any(token in name for token in (
+            "数据加载失败", "点击重试", "阅 读", "已加入书架", "更新于")):
+        return None
+    return name
+
+
+def op_open_first_group_account(dry_run="0"):
+    """在公众号分组网格中打开第一个账号；dry_run=1 只枚举不点击。
+
+    网格按钮的实测尺寸约 120x222，且必须同时存在「修改分组」和
+    「公众号」标题，防止在书架/搜索结果/文章页误用。
+    """
+    ax, _ = _ax()
+    if ax is None:
+        return {"ok": False, "error": "weread window not found"}
+    win = _window(ax)
+    if win is None:
+        return {"ok": False, "error": "no AX window"}
+
+    texts = set()
+    candidates = []
+
+    def _walk(el, depth):
+        if el is None or depth > 28:
+            return
+        role = _attr(el, "AXRole") or ""
+        values = []
+        for attr_name in ("AXDescription", "AXTitle"):
+            value = _attr(el, attr_name)
+            if isinstance(value, str) and value.strip():
+                values.append(value.strip())
+                texts.add(value.strip())
+        name = next((n for n in values if _group_account_name(n)), None)
+        frame = _frame(el) if name else None
+        if (name and role == "AXButton" and frame
+                and "AXPress" in _actions(el)):
+            x, y, w, h = frame
+            # 公众号封面卡片：明显高于普通顶部/底部工具栏按钮。
+            if 70 <= w <= 240 and 130 <= h <= 320 and y > 140:
+                candidates.append({
+                    "name": name, "el": el,
+                    "frame": [round(float(v), 1) for v in frame],
+                })
+        for child in (_attr(el, "AXChildren") or []):
+            _walk(child, depth + 1)
+
+    _walk(win, 0)
+    if "修改分组" not in texts or "公众号" not in texts:
+        return {"ok": False, "error": "not_in_mp_group",
+                "saw_modify_group": "修改分组" in texts}
+    if not candidates:
+        return {"ok": False, "error": "no_group_account"}
+    # 中文网格按行排列；先取最上面一行，再取最左一列。
+    candidates.sort(key=lambda c: (c["frame"][1], c["frame"][0]))
+    chosen = candidates[0]
+    result = {"ok": True, "name": chosen["name"],
+              "frame": chosen["frame"], "candidates": len(candidates)}
+    if str(dry_run) == "1":
+        result["dry_run"] = True
+        return result
+    err = AXUIElementPerformAction(chosen["el"], "AXPress")
+    if err != 0:
+        return {"ok": False, "error": f"AXPress failed: {err}",
+                **{k: v for k, v in result.items() if k != "ok"}}
+    result["pressed"] = True
+    return result
+
+
 OPS = {
     "ping": op_ping,
+    "open_first_group_account": op_open_first_group_account,
     "ensure_window": op_ensure_window,
     "press_at": op_press_at,
     "inspect_at": op_inspect_at,

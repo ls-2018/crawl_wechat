@@ -1355,6 +1355,46 @@ def _open_search_result_account(account_name):
     return False
 
 
+def _open_any_group_account():
+    """在公众号分组网格中打开任意一个账号，并验证确实离开网格。"""
+    if _captcha_dialog_ready():
+        return True
+    res = _ax_call("open_first_group_account")
+    if not (res and res.get("ok")):
+        print(f"[weread-ui] 任选公众号不可用：{(res or {}).get('error')}",
+              flush=True)
+        return False
+    name = res.get("name") or "第一个公众号"
+    print(f"[weread-ui] 已在公众号网格选择「{name}」，等待主页加载", flush=True)
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        time.sleep(1.5)
+        if _captcha_dialog_ready():
+            return True
+        if (_ax_find_text("已加入书架") or _ax_find_text("已关注")
+                or _ax_find_text("更新于", prefix=True)
+                or _ax_find_text("阅 读") or _ax_find_text("阅读")
+                or _looks_like_article_reader()):
+            print(f"[weread-ui] 已进入「{name}」主页/文章页", flush=True)
+            return True
+        still_group = (_ax_find_text("修改分组")
+                       and _ax_find_text("公众号"))
+        if not still_group:
+            # 页面可能正在切换；继续等到出现明确特征，不连续重复点击。
+            continue
+    print(f"[weread-ui] 选择「{name}」后未确认进入主页", flush=True)
+    return False
+
+
+def _open_any_group_account_from_home():
+    """先安全回到公众号分组，再任选一个账号作为验证入口。"""
+    if _captcha_dialog_ready():
+        return True
+    if not reopen_accounts_page():
+        return False
+    return _open_any_group_account()
+
+
 def _ax_fill_search(text):
     """后台填搜索词并回车，辅助进程内部已做「回车后回读校验 + 重填」。"""
     res = _ax_call("fill_search", text, timeout=45.0)
@@ -1538,7 +1578,7 @@ def _at_home():
     )
 
 
-def _navigate_by_screenshot(account_name=None):
+def _navigate_by_screenshot(account_name=None, outcome=None):
     """视觉定位导航，点击/填词尽量走后台 AX（不动光标、不抢焦点）。
 
     所有 UI 操作委托给 app 二进制辅助进程（sub/ax_helper.py）：
@@ -1550,6 +1590,8 @@ def _navigate_by_screenshot(account_name=None):
     """
     bounds = _find_weread_window()
     if bounds is None:
+        if outcome is not None:
+            outcome.update(reason="window_unavailable")
         print("[weread-ui] 截图导航失败：未找到微信读书窗口", flush=True)
         return False
     win_x, win_y, win_w, _ = _rect_values(bounds)
@@ -1591,6 +1633,9 @@ def _navigate_by_screenshot(account_name=None):
         if pt is not None:
             _ax_click(*pt)
             time.sleep(2.5)
+        if outcome is not None:
+            outcome.update(navigation_ok=True, page_reached=True,
+                           reason="navigated")
         print("[weread-ui] 截图导航完成（无账号名，进入公众号分组）", flush=True)
         return True
 
@@ -1641,6 +1686,9 @@ def _navigate_by_screenshot(account_name=None):
                 break
         if pressed:
             nav_ok = True
+            if outcome is not None:
+                outcome.update(navigation_ok=True, page_reached=True,
+                               reason="navigated")
             break
 
         pt = None
@@ -1667,8 +1715,15 @@ def _navigate_by_screenshot(account_name=None):
             continue
         _ax_click(*pt)
         time.sleep(3.0)
-        nav_ok = True
-        break
+        # 坐标点击已发出不等于进入主页；必须复用 AX 页面特征确认。
+        if _open_search_result_account(account_name):
+            nav_ok = True
+            if outcome is not None:
+                outcome.update(navigation_ok=True, page_reached=True,
+                               reason="navigated")
+            break
+        print(f"[weread-ui] 视觉点击后仍未确认进入「{account_name}」主页",
+              flush=True)
     if not nav_ok:
         print("[weread-ui] 截图导航中止（搜索/定位未成功）", flush=True)
         return False
@@ -1830,6 +1885,22 @@ def _captcha_hit(client):
     return False
 
 
+def _ax_helper_window_ready():
+    """以已签名 helper 的真实窗口读取判断 AX 是否可用。
+
+    AXIsProcessTrusted 在 spawn 子进程中可能误报 False；而 find_text
+    返回 not found 只表示没有该文字，不代表窗口不可读。
+    """
+    res = _ax_call("find_text", "__weread_ax_probe__")
+    if res is None:
+        return False, "helper_unavailable"
+    error = res.get("error")
+    if error in {"no AX window", "weread process not found",
+                 "weread window not found"}:
+        return False, error
+    return True, ("ok" if res.get("ok") else error or "readable")
+
+
 def _ax_trusted_cached():
     """AXIsProcessTrusted 带超时缓存：该调用偶发阻塞数分钟（TCC 守护
     进程查询卡住），曾把导航线程卡死在函数入口。超时按可信处理。"""
@@ -1848,27 +1919,73 @@ def _ax_trusted_cached():
     return _AX_TRUSTED
 
 
-def navigate_to_verification(account_name=None, timeout=WINDOW_WAIT_TIMEOUT):
+def navigate_to_verification(account_name=None, timeout=WINDOW_WAIT_TIMEOUT,
+                             outcome=None):
+    """导航并通过 outcome 区分“无弹窗”和“没能完成导航”。
+
+    outcome: {"reason": captcha|navigated|hidden|window_unavailable|
+              navigation_failed, "page_reached": bool}
+    返回值沿用旧调用语义：可能表示发现弹窗，也可能表示导航流程完成；
+    是否看到弹窗以 outcome["captcha"] / ["reason"] 为准。
+    """
+    if outcome is not None:
+        outcome.clear()
+        outcome.update({"ok": False, "captcha": False,
+                        "navigation_ok": False, "captcha_seen": False,
+                        "reason": "navigation_failed",
+                        "page_reached": False, "detail": ""})
+    try:
+        found = _navigate_to_verification_impl(
+            account_name=account_name, timeout=timeout, outcome=outcome)
+    except Exception as exc:
+        if outcome is not None:
+            outcome.update(reason="navigation_failed", detail=str(exc)[:300])
+        print(f"[weread-ui] 导航异常：{exc}", flush=True)
+        found = False
+    if outcome is not None:
+        # 注意：截图导航的 True 可能只表示“已完成搜索/进入页面”，
+        # 只有未标记 navigation_ok 的 True 才能判定为发现弹窗。
+        if found and not outcome.get("navigation_ok"):
+            outcome.update(ok=True, captcha=True, reason="captcha")
+        else:
+            outcome["captcha"] = False
+            outcome["ok"] = bool(outcome.get("navigation_ok"))
+            if outcome.get("captcha_seen"):
+                outcome["captcha_seen"] = True
+            if outcome.get("reason") == "navigation_failed" \
+                    and outcome.get("navigation_ok"):
+                outcome["reason"] = "navigated"
+    return bool(found)
+
+
+def _navigate_to_verification_impl(account_name=None,
+                                   timeout=WINDOW_WAIT_TIMEOUT, outcome=None):
     """等微信读书就绪后自动点到校验入口，返回是否触发了人机校验。
 
     有 account_name 时走 AX 搜索直达流程，否则退回坐标兜底流程。
-    每次进入校验流程都先重启微信读书客户端（用户要求）：全新状态
-    导航到目标公众号页，避免旧弹窗/黑屏残留干扰。
+    默认不重启客户端，避免把用户最小化的窗口重新显示。
     """
     print("[weread-ui] 导航流程启动", flush=True)
     # 最小化时 AXWindows 可能为空，无法可靠返回/填词；截图虽可用，
     # 但固定坐标点击没有意义。更重要的是绝不能为导航重启/恢复窗口。
     # 直接返回，让同步侧退避后重试文章 API（-2014 不一定需要验证码）。
     if _find_weread_window_number(onscreen_only=True) is None:
+        if outcome is not None:
+            outcome.update(reason="hidden", detail="window not onscreen")
         print("[weread-ui] 窗口最小化/不在当前桌面：跳过本次 UI 导航，"
               "不重启、不恢复、不盲点", flush=True)
         return False
     # AX 预检仅决定是否尝试 AX 快速路径：AXIsProcessTrusted 在爬虫
     # 子进程内偶发误报 False，而截图导航不依赖 AX，误报时不再中止导航
-    ax_usable = _ax_trusted_cached()
-    print("[weread-ui] AX 预检通过" if ax_usable
-          else "[weread-ui] AX 预检未通过（可能误报），直接走截图导航",
-          flush=True)
+    ax_usable, ax_detail = _ax_helper_window_ready()
+    if not ax_usable:
+        # 只有 helper 确实不可用时才参考系统信任状态；不能仅凭
+        # AXIsProcessTrusted=False 就跳过实际上可用的 AX 导航。
+        trusted = _ax_trusted_cached()
+        ax_usable = bool(trusted)
+        ax_detail = f"{ax_detail}; trusted={trusted}"
+    print(f"[weread-ui] AX 预检：{'可用' if ax_usable else '不可用'}"
+          f"（{ax_detail}）", flush=True)
 
     # 默认不再每次导航都重启：重启会让最小化的窗口重新显示，且冷启动
     # 首次填词容易失效。只有页面卡死等明确场景才由 _restart_weread 处理。
@@ -1914,16 +2031,21 @@ def navigate_to_verification(account_name=None, timeout=WINDOW_WAIT_TIMEOUT):
                 client = None
             time.sleep(0.5)
         if client is None:
+            if outcome is not None:
+                outcome.update(reason="window_unavailable",
+                               detail="no accessible WeRead window")
             print("[weread-ui] 微信读书窗口仍未就绪，放弃本次导航", flush=True)
             return False
 
     try:
         # 弹窗已存在时导航立即让位：绝不能边作答边点 UI（会互相干扰）
         if _captcha_hit(client):
+            if outcome is not None:
+                outcome["captcha_seen"] = True
             return True
         if not ax_usable:
             print("[weread-ui] 改用视觉定位导航（截图导航）", flush=True)
-            return _navigate_by_screenshot(account_name)
+            return _navigate_by_screenshot(account_name, outcome=outcome)
         # AX 树就绪短等待：AX 在爬虫子进程内实测不可用（-25204），
         # 长等待无意义，只给冷启动界面 10s 稳定窗口；超时即走
         # 视觉定位导航（截图导航），不再阻塞 180s。
@@ -1955,19 +2077,89 @@ def navigate_to_verification(account_name=None, timeout=WINDOW_WAIT_TIMEOUT):
         if ax_ready:
             print(f"[weread-ui] AX 树已就绪（{int(AX_READY_WAIT - (ax_deadline - time.time()))}s），"
                   "开始 AX 导航", flush=True)
-            return _navigate(client, account_name)
-        print("[weread-ui] AX 树未就绪，改用视觉定位导航（截图导航）", flush=True)
-        return _navigate_by_screenshot(account_name)
+            return _navigate(client, account_name, outcome=outcome)
+        if ax_usable:
+            print("[weread-ui] 进程内 AX 树未水合，但签名 helper 可读；"
+                  "使用 helper 执行 AX 导航", flush=True)
+            return _navigate_via_helper(account_name, outcome=outcome)
+        print("[weread-ui] AX 不可用，改用视觉定位导航（截图导航）", flush=True)
+        return _navigate_by_screenshot(account_name, outcome=outcome)
     except Exception as exc:
         print(f"[weread-ui] 导航异常，退回截图导航：{exc}", flush=True)
         try:
-            return _navigate_by_screenshot(account_name)
+            return _navigate_by_screenshot(account_name, outcome=outcome)
         except Exception as exc2:
             print(f"[weread-ui] 截图导航也失败：{exc2}", flush=True)
             return False
 
 
-def _navigate(client, account_name):
+def _navigate_via_helper(account_name, outcome=None):
+    """进程内 AX 树不可用时，全部通过已签名 helper 完成导航。"""
+    if _captcha_dialog_ready():
+        return _mark_nav_captcha(outcome)
+
+    # 最多逐级返回 10 次；只有 helper 确认找不到返回按钮或已到书架才停。
+    for _ in range(10):
+        if _captcha_dialog_ready():
+            return _mark_nav_captcha(outcome)
+        if _ax_find_text("书架"):
+            break
+        if not (_ax_press_text("返回按钮") or _ax_press_text("返回")):
+            break
+        time.sleep(1.0)
+    _ax_press_text("书架")
+    time.sleep(1.0)
+    if _captcha_dialog_ready():
+        return _mark_nav_captcha(outcome)
+
+    if not account_name:
+        if not reopen_accounts_page():
+            return False
+        reached = _open_any_group_account()
+    else:
+        if not _ax_press_text("搜索书城"):
+            print("[weread-ui] helper 未找到搜索书城，尝试公众号分组兜底",
+                  flush=True)
+            reached = _open_any_group_account_from_home()
+        elif not _ax_fill_search(account_name):
+            print(f"[weread-ui] helper 搜索「{account_name}」失败，"
+                  "尝试公众号分组兜底", flush=True)
+            reached = _open_any_group_account_from_home()
+        else:
+            time.sleep(2.5)
+            if _captcha_dialog_ready():
+                return _mark_nav_captcha(outcome)
+            _ax_press_text("公众号")
+            time.sleep(1.5)
+            reached = _open_search_result_account(account_name)
+            if not reached:
+                reached = _open_any_group_account_from_home()
+
+    if not reached:
+        return False
+    if _captcha_dialog_ready():
+        return _mark_nav_captcha(outcome)
+    deadline = time.time() + CAPTCHA_WAIT
+    while time.time() < deadline:
+        if _captcha_dialog_ready():
+            return _mark_nav_captcha(outcome)
+        time.sleep(0.8)
+    if trigger_verification_entry(account_name=account_name):
+        return _mark_nav_captcha(outcome)
+    if outcome is not None:
+        outcome.update(navigation_ok=True, page_reached=True,
+                       reason="navigated")
+    print("[weread-ui] helper 导航完成，未检测到校验弹窗", flush=True)
+    return False
+
+
+def _mark_nav_captcha(outcome):
+    if outcome is not None:
+        outcome["captcha_seen"] = True
+    return True
+
+
+def _navigate(client, account_name, outcome=None):
     app = client.app
     # 后台模式不激活窗口：AXPress 对后台窗口有效，不打断用户当前操作
     if not BACKGROUND_UI:
@@ -1982,7 +2174,7 @@ def _navigate(client, account_name):
     # 无效，找不到按钮时用窗口左上角箭头坐标兜底按压（后台）。
     for _ in range(10):
         if _captcha_hit(client):
-            return True
+            return _mark_nav_captcha(outcome)
         if client.find("书架"):
             break  # 已在首页
         backs = client.find("返回按钮") or client.find("返回")
@@ -2002,11 +2194,11 @@ def _navigate(client, account_name):
         time.sleep(1.0)
     # 确保落在书架标签
     if _captcha_hit(client):
-        return True
+        return _mark_nav_captcha(outcome)
     client.press_first("书架")
     time.sleep(1.0)
     if _captcha_hit(client):
-        return True
+        return _mark_nav_captcha(outcome)
 
     if not account_name:
         bounds = _find_weread_window()
@@ -2049,23 +2241,31 @@ def _navigate(client, account_name):
     print("[weread-ui] 已回车搜索", flush=True)
     time.sleep(3.0)
     if _captcha_hit(client):
-        return True
+        return _mark_nav_captcha(outcome)
 
     # 切到「公众号」分类（默认「全部」不含公众号结果）
     client.press_first("公众号", wait=2.5)
     if _captcha_hit(client):
-        return True
+        return _mark_nav_captcha(outcome)
 
     # 点搜索结果里的目标公众号，并验证确实进入主页（AXPress 可能假成功）
-    if not _open_search_result_account(account_name):
-        print(f"[weread-ui] 搜索结果中未能进入「{account_name}」，改用坐标兜底",
-              flush=True)
-        bounds = _find_weread_window()
-        if bounds is None:
-            return False
-        _fallback_click_flow(bounds, client)
+    account_reached = _open_search_result_account(account_name)
+    if not account_reached:
+        print(f"[weread-ui] 未能进入「{account_name}」，"
+              "改为回到公众号分组任选一个账号", flush=True)
+        account_reached = _open_any_group_account_from_home()
+    if not account_reached:
+        print(f"[weread-ui] 目标账号及公众号分组均未确认进入，"
+              "本次导航结果按失败处理", flush=True)
+        return False
+    if outcome is not None and _captcha_dialog_ready():
+        outcome["captcha_seen"] = True
 
-    return _wait_captcha(client, try_catalog=True, account_name=account_name)
+    found = _wait_captcha(client, try_catalog=True, account_name=account_name)
+    if outcome is not None and not found:
+        outcome.update(navigation_ok=True, page_reached=True,
+                       reason="navigated")
+    return found
 
 
 def _captcha_prompt(client):
@@ -2126,6 +2326,17 @@ def _restart_weread_locked(subprocess):
 
     bundle = getattr(app, "bundleURL", None)
     bundle = bundle() if callable(bundle) else bundle
+    # 从 DMG/临时 Translocation 路径运行时，旧实例可能不响应 kill，
+    # 或 open 只是激活旧进程。优先使用已安装的稳定副本。
+    installed_bundles = (
+        "/Applications/微信读书.app",
+        "/Applications/WeRead.app",
+        os.path.expanduser("~/Applications/微信读书.app"),
+        os.path.expanduser("~/Applications/WeRead.app"),
+    )
+    installed = next((p for p in installed_bundles if os.path.exists(p)), None)
+    if installed:
+        bundle = installed
 
     def _pid():
         pid = getattr(app, "processIdentifier", 0)
@@ -2149,15 +2360,36 @@ def _restart_weread_locked(subprocess):
     except Exception:
         pass
     time.sleep(1)
-    print("[weread-ui] 已重启微信读书客户端，等待窗口就绪…", flush=True)
+    if pid:
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            except PermissionError:
+                break
+            time.sleep(0.25)
+        else:
+            print(f"[weread-ui] 旧微信读书进程 {pid} 未退出，"
+                  "不再重复 open/重启，避免假重启", flush=True)
+            return False
+    print("[weread-ui] 正在重新打开微信读书客户端，等待窗口就绪…", flush=True)
     try:
         if bundle is not None:
-            subprocess.run(["open", "-g", str(bundle)], check=False, timeout=10)
+            opened = subprocess.run(["open", "-g", str(bundle)], check=False,
+                                    timeout=10)
         else:
-            subprocess.run(["open", "-g", "-a", WEREAD_APP_NAMES[0]],
-                           check=False, timeout=10)
+            opened = subprocess.run(["open", "-g", "-a", WEREAD_APP_NAMES[0]],
+                                    check=False, timeout=10)
+        if opened.returncode != 0:
+            print(f"[weread-ui] open 返回 {opened.returncode}，重启失败", flush=True)
+            return False
     except Exception as exc:
         print(f"[weread-ui] 微信读书重启失败：{exc}", flush=True)
+        return False
+    if pid and _weread_window_pid() == pid:
+        print("[weread-ui] 重启后仍是旧进程，停止等待", flush=True)
         return False
     return _wait_weread_window(40)
 
@@ -2355,18 +2587,43 @@ def reopen_accounts_page(client=None):
     for attempt in range(6):
         if _at_home_ax(timeout=2.0):
             break
-        if _ax_press_text("返回按钮"):
+        press = _ax_press_text_ex("返回按钮")
+        if press and press.get("ok"):
             print("[weread-ui] 复核：后台按压「返回按钮」", flush=True)
         else:
+            error = (press or {}).get("error", "辅助进程无响应")
+            # 窗口不存在/尚未水合/辅助进程异常时，旧 CG 坐标可能来自
+            # 已消失的窗口。禁止继续盲点，更不要因此反复重启客户端。
+            if press is None or error in {
+                "no AX window", "weread process not found",
+                "weread window not found",
+            }:
+                print(f"[weread-ui] 复核：微信读书窗口不可操作（{error}），"
+                      "停止点击，等待下一轮重试", flush=True)
+                return False
             bounds = _find_weread_window()
             if bounds is None:
+                print("[weread-ui] 复核：CG 窗口已消失，停止点击", flush=True)
                 return False
             win_x, win_y, win_w, _ = _rect_values(bounds)
-            _ax_click(win_x + 16, win_y + 62)
+            if not _ax_click(win_x + 16, win_y + 62):
+                print("[weread-ui] 复核：返回按钮点击未被 AX 接受，"
+                      "停止本轮盲点", flush=True)
+                return False
             print("[weread-ui] 复核：点击左上角返回箭头", flush=True)
         time.sleep(1.3)
 
     if not _at_home_ax(timeout=4.0):
+        # 读取最后一次 AX 错误，区分“不在首页”和“窗口根本不可读”。
+        home_probe = _ax_call("find_text", "书架")
+        probe_error = (home_probe or {}).get("error")
+        if home_probe is None or probe_error in {
+            "no AX window", "weread process not found",
+            "weread window not found",
+        }:
+            print(f"[weread-ui] 复核：无法读取书架状态（{probe_error or '辅助进程无响应'}），"
+                  "停止重启，等待窗口恢复", flush=True)
+            return False
         if _find_weread_window_number(True) is None:
             print("[weread-ui] 复核：窗口最小化，停止盲点/重启；"
                   "保持最小化，等待下次可见后复核", flush=True)

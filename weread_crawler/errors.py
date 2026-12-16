@@ -32,9 +32,15 @@ def raise_for_payload(payload, where=""):
     if code == 0:
         return
     message = payload.get("errMsg") or payload.get("errmsg") or str(code)
+    err_log = payload.get("errLog")
+    if err_log:
+        message = f"{message}（errLog={err_log}）"
     prefix = f"{where}: " if where else ""
     if code in AUTH_CODES:
         raise AuthExpired(f"{prefix}{code} {message}", code=code)
     if code in RISK_CODES:
-        raise RiskControl(f"{prefix}{code} {message}（需要人机校验，请稍后手动打开微信读书）", code=code, retriable=False)
+        hint = ("需要人机校验，请稍后手动打开微信读书" if code == -2014
+                else "文章接口访问受限；暂停高频请求，等待冷却后重试")
+        raise RiskControl(f"{prefix}{code} {message}（{hint}）",
+                          code=code, retriable=False)
     raise WeReadError(f"{prefix}{code} {message}", code=code)

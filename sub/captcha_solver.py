@@ -407,6 +407,23 @@ def _dialog_visible(image_path):
     return captcha_dialog_present(image_path)
 
 
+def captcha_visible_now():
+    """只读检查当前是否已有真实验证码弹窗，供导航前快速让位。"""
+    fd, tmp = tempfile.mkstemp(suffix=".png")
+    os.close(fd)
+    try:
+        if screenshot_weread(tmp) is None:
+            return False
+        return bool(_dialog_visible(tmp))
+    except Exception:
+        return False
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
 def _confirm_gone_passed(tmp, rounds_used, answered=1):
     """弹窗疑似消失：间隔 2s 复查两次确认，再退回公众号页复核。
 
@@ -541,7 +558,35 @@ def _captcha_blocked_by_hidden_window():
         return False
 
 
-def solve_once(max_rounds=None, wait_first=150.0, account_name=None):
+def _record_outcome(outcome, ok, reason, detail="", **fields):
+    """记录可判断的恢复结果；outcome 为可选 dict，旧调用方不受影响。"""
+    if outcome is not None:
+        outcome.update({"ok": bool(ok), "reason": reason,
+                        "detail": str(detail or "")[:300]})
+        outcome.update(fields)
+    return bool(ok)
+
+
+def solve_once(max_rounds=None, wait_first=150.0, account_name=None,
+               outcome=None, trigger_entry=True):
+    """执行一次求解，并通过可选 outcome 返回可判断的失败原因。"""
+    if outcome is not None:
+        outcome.clear()
+        outcome.update({"ok": False, "reason": "", "detail": ""})
+    ok = _solve_once_impl(max_rounds=max_rounds, wait_first=wait_first,
+                          account_name=account_name, outcome=outcome,
+                          trigger_entry=trigger_entry)
+    if outcome is not None:
+        outcome["ok"] = bool(ok)
+        if ok:
+            outcome["reason"] = "solved"
+        elif not outcome.get("reason"):
+            outcome["reason"] = "captcha_failed"
+    return ok
+
+
+def _solve_once_impl(max_rounds=None, wait_first=150.0, account_name=None,
+                     outcome=None, trigger_entry=True):
     """等待并自动作答校验弹窗；每轮间隔 5~10 秒。
 
     轮数 WEREAD_CAPTCHA_ROUNDS：默认 0 = 不设固定上限，但第 11 轮起
@@ -558,11 +603,15 @@ def solve_once(max_rounds=None, wait_first=150.0, account_name=None):
     if manual_mode():
         print(f"[captcha] 手动处理模式（{vision_description()}）："
               "请在微信读书客户端完成选图，脚本自动点「确定」", flush=True)
-        return wait_and_click_confirm_image(timeout=600.0)
+        ok = wait_and_click_confirm_image(timeout=600.0)
+        _record_outcome(outcome, ok, "solved" if ok else "manual_pending")
+        return ok
     if not vision_enabled():
         print("[captcha] 云端视觉模型未配置 API key，选图转人工，"
               "选完后脚本自动点「确定」", flush=True)
-        return wait_and_click_confirm_image(timeout=300.0)
+        ok = wait_and_click_confirm_image(timeout=300.0)
+        _record_outcome(outcome, ok, "solved" if ok else "manual_pending")
+        return ok
 
     fd, tmp = tempfile.mkstemp(suffix=".png")
     os.close(fd)
@@ -570,6 +619,9 @@ def solve_once(max_rounds=None, wait_first=150.0, account_name=None):
     answers = []  # 每轮模型给出的编号，供自检发现长期重复
     shot_signatures = []
     failed_selfchecks = 0
+    reopen_failures = 0
+    screenshot_failures = 0
+    initial_screenshots_ok = 0
     selfcheck_every = max(1, int(os.getenv("WEREAD_CAPTCHA_SELFCHECK_EVERY", "10")))
     selfcheck_start = max(2, int(os.getenv("WEREAD_CAPTCHA_SELFCHECK_AFTER", "10")))
     try:
@@ -583,10 +635,14 @@ def solve_once(max_rounds=None, wait_first=150.0, account_name=None):
                 print("[captcha] 等待弹窗期间窗口最小化：停止 UI 恢复流程，"
                       "不导航、不调模型、不点击", flush=True)
                 LAST_BLOCKED_HIDDEN = True
+                _record_outcome(outcome, False, "hidden",
+                                "window not onscreen")
                 return False
-            if screenshot_weread(tmp) is not None and _dialog_visible(tmp):
-                break
-            if time.time() - last_trigger >= 35.0:
+            if screenshot_weread(tmp) is not None:
+                initial_screenshots_ok += 1
+                if _dialog_visible(tmp):
+                    break
+            if trigger_entry and time.time() - last_trigger >= 35.0:
                 last_trigger = time.time()
                 try:
                     from sub.weread_ui import trigger_verification_entry
@@ -598,7 +654,18 @@ def solve_once(max_rounds=None, wait_first=150.0, account_name=None):
                     print(f"[captcha] 主动触发入口失败：{exc}", flush=True)
             time.sleep(2.0)
         else:
-            print("[captcha] 等待校验弹窗超时，未出现弹窗", flush=True)
+            if initial_screenshots_ok > 0:
+                print("[captcha] 等待校验弹窗超时：截图可用，未检测到弹窗",
+                      flush=True)
+                _record_outcome(outcome, False, "no_dialog",
+                                f"{initial_screenshots_ok} successful screenshots",
+                                screenshots_ok=initial_screenshots_ok)
+            else:
+                print("[captcha] 等待校验弹窗超时：没有一次截图成功，"
+                      "不能判定为无弹窗", flush=True)
+                _record_outcome(outcome, False, "screenshot_failed",
+                                "no successful window screenshot",
+                                screenshots_ok=0)
             # 不能把「没看到弹窗」当通过：可能是 -2041 等其他限制、
             # 导航未触发或弹窗被拦截。返回 False 让同步侧退避后重试，
             # 避免误报「校验通过」并立刻高频请求。
@@ -616,9 +683,16 @@ def solve_once(max_rounds=None, wait_first=150.0, account_name=None):
 
             # 每轮先重新截图：不能拿等待前的旧图让模型识别新题
             if screenshot_weread(tmp) is None:
-                print("[captcha] 本轮截图失败，2s 后重试", flush=True)
+                screenshot_failures += 1
+                if screenshot_failures >= 3:
+                    print("[captcha] 连续 3 次截图失败，停止本轮并交回同步侧退避",
+                          flush=True)
+                    return False
+                print(f"[captcha] 本轮截图失败（连续 {screenshot_failures}/3），"
+                      "2s 后重试", flush=True)
                 time.sleep(2.0)
                 continue
+            screenshot_failures = 0
             if not _dialog_visible(tmp):
                 # 弹窗消失：复查并重新进入公众号页验证是否真的通过。
                 # 复核失败就回到循环顶部，绝不能继续对没有弹窗的截图答题。
@@ -629,7 +703,15 @@ def solve_once(max_rounds=None, wait_first=150.0, account_name=None):
                           "不判定通过，结束本轮并退避，保持窗口最小化",
                           flush=True)
                     return False
+                reopen_failures += 1
+                if reopen_failures >= 2:
+                    print("[captcha] 连续 2 次无法回到公众号页复核，"
+                          "停止本轮并交回同步侧退避，不再反复重启客户端",
+                          flush=True)
+                    return False
                 continue
+
+            reopen_failures = 0
 
             # 腾讯六宫格没有可 AXPress 的图片节点，PID 定向点击实测无效，
             # 只能真实全局鼠标。用户要求最小化时绝不弹窗/不动当前桌面，

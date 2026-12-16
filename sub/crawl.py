@@ -111,6 +111,18 @@ class Crawl:
         self.paused = True
 
     def _status(self, message):
+        try:
+            from sub import runtime_state
+            now = time.time()
+            if now - getattr(self, "_last_progress_hb", 0) >= 10:
+                self._last_progress_hb = now
+                phase = (message.get("type") if isinstance(message, dict)
+                         else str(message)[:24]) or "progress"
+                runtime_state.write_heartbeat(
+                    phase, account=(message.get("account", "")
+                                    if isinstance(message, dict) else ""))
+        except Exception:
+            pass
         if self.status_queue is None:
             return
         try:
@@ -118,27 +130,147 @@ class Crawl:
         except Exception:
             pass
 
+    def _wait_with_heartbeat(self, seconds, phase="waiting"):
+        """等待事件或超时，同时每 ≤15s 更新心跳；返回是否收到唤醒。"""
+        from sub import runtime_state
+
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            runtime_state.write_heartbeat(phase)
+            chunk = min(15.0, remaining)
+            if self.wake_event is None:
+                time.sleep(chunk)
+                continue
+            if self.wake_event.wait(chunk):
+                self.wake_event.clear()
+                return True
+
     def run(self):
+        from sub import runtime_state
+
+        # 仅首次安装/用户主动退出后保持暂停；异常重启若已有启动意图则续爬。
+        if runtime_state.sync_requested():
+            self.paused = False
+            print("[sync] 检测到此前的自动同步状态，重启后自动续爬", flush=True)
         while True:
             # 启动默认暂停：阻塞等待「立即同步」唤醒，不发送任何请求
             if self.paused:
+                runtime_state.write_heartbeat("paused")
                 print("[sync] 爬虫待命：点击悬浮条「立即同步」开始爬取", flush=True)
                 self._status("爬虫未启动：点击「立即同步」开始")
                 if self.wake_event is not None:
-                    self.wake_event.wait()
-                    self.wake_event.clear()
+                    while self.paused:
+                        # 短周期等待既能响应点击，也能避免永久阻塞且无心跳。
+                        if self.wake_event.wait(15):
+                            self.wake_event.clear()
+                            break
+                        runtime_state.write_heartbeat("paused")
                 else:
                     while self.paused:
-                        time.sleep(300)
+                        time.sleep(15)
+                        runtime_state.write_heartbeat("paused")
                 self.paused = False
+                runtime_state.mark_sync_requested("user")
                 print("[sync] 收到启动指令，开始爬取", flush=True)
                 continue
+            runtime_state.write_heartbeat("cycle")
+            # 进程/机器重启后仍保留限流冷却，不能立刻请求书架或文章接口。
+            backoff = runtime_state.read_backoff()
+            try:
+                backoff_remaining = float(backoff.get("until") or 0) - time.time()
+            except (TypeError, ValueError):
+                backoff_remaining = 0
+            if (backoff_remaining > 0
+                    and int(backoff.get("streak") or 0) >= 3
+                    and not runtime_state.read_manual_required()
+                    and int(backoff.get("code") or 0) == -2014):
+                # 人工闸门只用于可通过客户端验证解除的 -2014。
+                # -2041 的公开含义不明确，不能伪造“验证后即可恢复”的
+                # 结论；它走持久化退避，避免高频试探。
+                runtime_state.save_manual_required(
+                    -2014, "连续 3 次限流，需在微信读书完成验证后手动恢复")
+            if runtime_state.read_manual_required():
+                print("[sync] 已连续多次限流：暂停自动试探。请在微信读书中"
+                      "打开任一公众号文章完成验证/确认可正常阅读，"
+                      "然后点击「立即同步」恢复", flush=True)
+                self._status({"type": "error",
+                              "message": "需在微信读书完成验证后，点击立即同步"})
+                required_since = runtime_state.manual_required_since()
+                last_stale_log = 0.0
+                while runtime_state.read_manual_required():
+                    user_retry = (runtime_state.sync_intent_updated_at()
+                                  > required_since)
+                    if user_retry:
+                        if self.wake_event is not None:
+                            self.wake_event.clear()
+                        runtime_state.clear_manual_required()
+                        runtime_state.clear_backoff()
+                        self._risk_streak = 0
+                        self._last_cycle_risk = False
+                        self.risk_hit = False
+                        print("[sync] 收到手动恢复指令，重新尝试同步", flush=True)
+                        break
+                    if self.wake_event is not None:
+                        self.wake_event.clear()
+                    # 防止用户点击恰好发生在上面的检查与 clear 之间：
+                    # clear 后必须再看一次 intent；若已更新，立即回到循环
+                    # 顶部解除人工闸门，而不是睡满一小时。
+                    if (runtime_state.sync_intent_updated_at()
+                            > required_since):
+                        continue
+                    awakened = self._wait_with_heartbeat(3600, "manual-verification")
+                    if awakened and time.time() - last_stale_log > 300:
+                        last_stale_log = time.time()
+                        print("[sync] 忽略旧的自动重试信号，继续等待人工验证",
+                              flush=True)
+                continue
+            if backoff:
+                try:
+                    # 只继承近期连续限流；隔天的旧记录不抬高首次退避。
+                    if time.time() - float(backoff.get("updated_at") or 0) <= 6 * 3600:
+                        self._risk_streak = max(
+                            self._risk_streak, int(backoff.get("streak") or 0))
+                        self._last_cycle_risk = True
+                except (TypeError, ValueError):
+                    pass
+            try:
+                remaining = float(backoff.get("until") or 0) - time.time()
+            except (TypeError, ValueError):
+                remaining = 0
+            if remaining > 0:
+                # 只有冷却开始后的新用户点击才能提前重试；旧的定时器
+                # 唤醒没有新 intent，必须继续遵守退避。
+                intent_at = runtime_state.sync_intent_updated_at()
+                backoff_at = 0.0
+                try:
+                    backoff_at = float(backoff.get("updated_at") or 0)
+                except (TypeError, ValueError):
+                    pass
+                if intent_at > backoff_at:
+                    runtime_state.clear_backoff()
+                    self._risk_streak = 0
+                    self._last_cycle_risk = False
+                    self.risk_hit = False
+                    print("[sync] 收到新的手动同步指令，提前结束风控冷却并重试",
+                          flush=True)
+                    continue
+                print(f"[sync] 沿用上次风控冷却：剩余 {remaining/60:.1f} 分钟，"
+                      "期间不发请求", flush=True)
+                self._status({"type": "error",
+                              "message": f"风控冷却中，剩余 {remaining/60:.0f} 分钟"})
+                self._wait_with_heartbeat(remaining, "rate-backoff")
+                continue
+            if backoff:
+                runtime_state.clear_backoff()
             # 深夜安静时段：暂停爬取，模拟人类作息
             if _in_quiet_hours():
                 print(f"[sync] 深夜休息（安静时段 {QUIET_START}~{QUIET_END} 点），"
                       "暂停爬取", flush=True)
                 while _in_quiet_hours():
-                    time.sleep(300)
+                    self._wait_with_heartbeat(300, "quiet-hours")
                 print("[sync] 休息结束，继续同步", flush=True)
             result = self.sync_once()
             if result and result.get("new_articles") and not self.risk_hit:
@@ -161,8 +293,9 @@ class Crawl:
                     # 由下一轮 sync_once 重新检测风控并恢复。
                     wait_timeout = max(60, RISK_RETRY_INTERVAL) * 4
                     while True:
-                        if self.wake_event.wait(wait_timeout):
-                            self.wake_event.clear()
+                        awakened = self._wait_with_heartbeat(
+                            wait_timeout, "risk-wait")
+                        if awakened:
                             if not self._solving:
                                 break
                             print("[sync] 收到唤醒但求解仍在进行，继续等待",
@@ -192,10 +325,9 @@ class Crawl:
                                               timeout))
                     print(f"[sync] 等待 {wait_seconds/60:.1f} 分钟后重试"
                           "临时延后的公众号", flush=True)
-                if self.wake_event.wait(wait_seconds):
-                    self.wake_event.clear()
+                self._wait_with_heartbeat(wait_seconds, "interval-wait")
                 continue
-            time.sleep(timeout)
+            self._wait_with_heartbeat(timeout, "interval-wait")
 
     def _note_risk_result(self, account, ok):
         """记录某账号的恢复结果；连续失败时临时延后该账号。"""
@@ -217,7 +349,299 @@ class Crawl:
               "（不标记完成，到期自动重试）", flush=True)
         return delay
 
-    def _start_risk_recovery(self, account=None):
+    def _sleep_with_heartbeat(self, seconds, phase):
+        """工作线程内分段等待；不消费 wake_event，避免抢走用户点击。"""
+        from sub import runtime_state
+
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            runtime_state.write_heartbeat(phase)
+            time.sleep(min(15.0, remaining))
+
+    def _wait_for_visible_window(self, timeout=600):
+        """窗口隐藏时等待其恢复；不主动还原窗口，期间持续写心跳。"""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while time.monotonic() < deadline:
+            self._sleep_with_heartbeat(
+                min(15.0, deadline - time.monotonic()), "rate-hidden-wait")
+            try:
+                from sub.weread_ui import _find_weread_window_number
+                if (_find_weread_window_number(onscreen_only=True) is not None
+                        and not _display_asleep()):
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _rate_limit_pause(self, delay):
+        """-2014 限流退避：期间零请求，并持续给主进程写心跳。"""
+        self._sleep_with_heartbeat(delay, "rate-backoff")
+        self._solving = False
+        if self.wake_event is not None:
+            self.wake_event.set()
+
+    def _notify_rate_limit(self, delay):
+        """连续多次 -2014 时提醒一次，避免无限静默撞限流。"""
+        now = time.time()
+        if now - getattr(self, "_last_rate_notify", 0) < 3600:
+            return
+        self._last_rate_notify = now
+        try:
+            subprocess.run(
+                ["osascript", "-e",
+                 f'display notification "微信读书持续限流，已自动退避 '
+                 f'{delay/60:.0f} 分钟；无需反复点击立即同步" '
+                 'with title "公众号爬虫"'],
+                check=False, timeout=10,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            print("[sync] 已发送持续限流通知", flush=True)
+        except Exception:
+            pass
+
+    def _rate_backoff_delay(self):
+        base = max(300, int(os.getenv("RATE_LIMIT_BACKOFF", "900")))
+        exponent = min(max(0, self._risk_streak - 1), 3)
+        delay = min(7200, base * (2 ** exponent))
+        return int(delay + random.uniform(0, min(60, delay * 0.05)))
+
+    def _finish_rate_recovery(self, account, delay, reason, detail=""):
+        """恢复线程唯一收尾口：复位状态、更新账号延后并唤醒主循环。"""
+        if delay > 0 and reason not in ("manual", "solved", "no_dialog"):
+            if account:
+                until = time.time() + delay
+                self._deferred_until[account] = until
+                self._account_failures[account] = \
+                    self._account_failures.get(account, 0) + 1
+        self._solving = False
+        if self.wake_event is not None:
+            self.wake_event.set()
+
+    def _start_rate_limit_recovery(self, account, code):
+        """-2014：先验证一次，再决定退避、低速重试或等待人工。"""
+        self._solving = True
+        self._solver_thread = threading.Thread(
+            target=self._rate_limit_recovery_worker,
+            args=(account, code), name="weread-rate-recovery", daemon=True)
+        self._solver_thread.start()
+
+    def _rate_limit_recovery_worker(self, account, code):
+        from sub import runtime_state
+
+        nav = {}
+        solve = {}
+        try:
+            if not _open_weread():
+                print("[sync] -2014：无法打开微信读书，不能确认是否存在校验；"
+                      "60s 后重试", flush=True)
+                self._status({"type": "error",
+                              "message": "无法打开微信读书，稍后重试"})
+                self._sleep_with_heartbeat(60, "rate-open-retry")
+                self._finish_rate_recovery(account, 60, "open_failed")
+                return
+
+            hidden = _display_asleep()
+            if not hidden:
+                try:
+                    from sub.weread_ui import _find_weread_window_number
+                    hidden = _find_weread_window_number(onscreen_only=True) is None
+                except Exception:
+                    hidden = False
+            if hidden:
+                self._hidden_global_hits += 1
+                print("[sync] -2014：微信读书最小化/不在当前桌面或屏幕休眠，"
+                      "不恢复窗口、不导航、不点击；10 分钟后再检查", flush=True)
+                self._status({"type": "error",
+                              "message": "请打开微信读书窗口完成验证；保持最小化时不会自动操作"})
+                self._notify_manual_once(
+                    "请打开微信读书窗口并确认文章可正常阅读；完成后点击立即同步")
+                if account:
+                    self._account_failures[account] = \
+                        self._account_failures.get(account, 0) + 1
+                    self._deferred_until[account] = time.time() + 600
+                if self._wait_for_visible_window(600):
+                    print("[sync] -2014：微信读书窗口已恢复可见，"
+                          "提前结束隐藏等待", flush=True)
+                self._finish_rate_recovery(account, 0, "hidden")
+                return
+
+            # 关键：弹窗可能已经盖在当前页面。先只读检测并直接作答，
+            # 绝不能先执行“返回首页/搜索公众号”，否则会与求解器抢鼠标。
+            existing_captcha = False
+            try:
+                from sub.captcha_solver import captcha_visible_now
+                existing_captcha = captcha_visible_now()
+            except Exception as exc:
+                print(f"[sync] -2014：现有弹窗预检异常，继续有界导航：{exc}",
+                      flush=True)
+            if existing_captcha:
+                nav.update(reason="captcha", captcha=True, captcha_seen=True,
+                           navigation_ok=False, page_reached=False)
+                print("[sync] -2014：检测到当前已有人机校验，跳过导航并直接作答",
+                      flush=True)
+            elif _env_bool("WEREAD_AUTO_NAVIGATE", True):
+                try:
+                    from sub.weread_ui import navigate_to_verification
+                    if account:
+                        print(f"[sync] -2014：未发现现有弹窗，导航到公众号"
+                              f"「{account}」检查验证入口", flush=True)
+                    navigate_to_verification(account_name=account, outcome=nav)
+                except Exception as exc:
+                    nav.update(reason="navigation_failed", detail=str(exc)[:300])
+                    print(f"[sync] -2014：导航异常：{exc}", flush=True)
+            else:
+                nav.update(reason="navigate_disabled", navigation_ok=True)
+
+            if nav.get("reason") == "captcha" or nav.get("captcha"):
+                print("[sync] -2014：开始自动识别并提交人机校验", flush=True)
+
+            navigation_ok = bool(nav.get("navigation_ok")) \
+                or nav.get("reason") == "navigate_disabled"
+            # 即使导航未完成，也被动检测已有弹窗；但导航失败时不再主动
+            # 点击“重试/阅读”等入口，避免在页面/AX 状态不明时扩大操作。
+            if _env_bool("WEREAD_AUTO_CAPTCHA", True):
+                from sub.captcha_solver import solve_once
+                wait_first = float(os.getenv("WEREAD_RATE_CHECK_WAIT", "75"))
+                ok = solve_once(
+                    wait_first=wait_first, account_name=account,
+                    outcome=solve, trigger_entry=bool(
+                        nav.get("page_reached")
+                        or nav.get("reason") == "navigate_disabled"))
+            else:
+                ok = False
+                solve["reason"] = "captcha_disabled"
+
+            if ok:
+                delay = min(random.uniform(30, 60), 60)
+                print(f"[sync] -2014：验证已通过，{delay:.0f}s 后尝试同步；"
+                      "连续风控计数待实际爬取成功后清零", flush=True)
+                self._status({"type": "done",
+                              "message": "验证已通过，稍后继续同步"})
+                self._sleep_with_heartbeat(delay, "rate-verified-cooldown")
+                self._finish_rate_recovery(account, delay, "solved")
+                return
+
+            # 导航失败比 solver 的 no_dialog 更有解释力：搜索页/首页也
+            # 可能截图正常，但那里没有弹窗不代表目标文章页无需验证。
+            if not navigation_ok and nav.get("reason") not in (
+                    "captcha", "navigate_disabled"):
+                reason = nav.get("reason") or "navigation_failed"
+                detail = nav.get("detail") or ""
+            else:
+                reason = solve.get("reason") or nav.get("reason") or "unknown"
+                detail = solve.get("detail") or nav.get("detail") or ""
+            no_dialog = (reason == "no_dialog" and navigation_ok
+                         and bool(nav.get("page_reached")))
+            if no_dialog:
+                if self._risk_streak >= 3:
+                    self._enter_manual_verification(
+                        code, "连续 3 次 -2014；已完成导航和截图检查，未发现弹窗")
+                    return
+                delay = self._rate_backoff_delay()
+                until = time.time() + delay
+                runtime_state.save_backoff(until, code, self._risk_streak)
+                if account:
+                    self._deferred_until[account] = until
+                    self._account_failures[account] = \
+                        self._account_failures.get(account, 0) + 1
+                print(f"[sync] -2014：导航及截图检查正常，未检测到校验弹窗；"
+                      f"第 {self._risk_streak} 次连续限流，退避 "
+                      f"{delay/60:.1f} 分钟，期间零请求，到期自动重试", flush=True)
+                if self._risk_streak >= 3:
+                    self._notify_rate_limit(delay)
+                self._status({"type": "error",
+                              "message": f"未发现弹窗；限流退避 {delay/60:.0f} 分钟"})
+                self._sleep_with_heartbeat(delay, "rate-backoff")
+                self._finish_rate_recovery(account, delay, "no_dialog")
+                return
+
+            # 权限/导航/截图失败：不能写成“无弹窗”，也不能按普通频率
+            # 限流睡 30~60 分钟后掩盖问题。低速重试，并在连续失败后
+            # 进入人工验证闸门。
+            if self._risk_streak >= 3:
+                self._enter_manual_verification(
+                    code, f"自动验证未确认（{reason}）：{detail}")
+                return
+            delay = 300
+            if reason == "hidden":
+                delay = 600
+            print(f"[sync] -2014：未能确认校验状态（原因={reason}"
+                  f"{('；' + detail) if detail else ''}），不按“无弹窗”处理；"
+                  f"{delay}s 后重试。请检查辅助功能/屏幕录制权限及微信读书窗口",
+                  flush=True)
+            self._status({
+                "type": "error",
+                "message": "无法确认微信读书验证状态，请检查窗口及辅助功能/屏幕录制权限",
+            })
+            self._notify_manual_once(
+                "无法自动检查微信读书验证状态，请确认窗口可见，并检查辅助功能与屏幕录制权限")
+            self._sleep_with_heartbeat(delay, "rate-check-retry")
+            self._finish_rate_recovery(account, delay, reason, detail)
+        except Exception as exc:
+            print(f"[sync] -2014 恢复流程异常：{exc}", flush=True)
+            try:
+                self._sleep_with_heartbeat(60, "rate-recovery-error")
+            except Exception:
+                pass
+            self._finish_rate_recovery(account, 60, "exception", str(exc))
+
+    def _notify_manual_once(self, text):
+        now = time.time()
+        if now - getattr(self, "_manual_notified_at", 0) < 600:
+            return
+        self._manual_notified_at = now
+        try:
+            subprocess.run(
+                ["osascript", "-e",
+                 f'display notification "{text}" with title "公众号爬虫需要检查"'],
+                check=False, timeout=10,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+
+    def _enter_manual_verification(self, code, detail):
+        from sub import runtime_state
+
+        runtime_state.clear_backoff()
+        runtime_state.save_manual_required(code, detail)
+        self._status({"type": "error",
+                      "message": "需在微信读书确认验证/文章可加载后，点击立即同步"})
+        self._notify_manual_once("多次自动恢复未确认，请在微信读书完成验证后点击立即同步")
+        print(f"[sync] 连续 {self._risk_streak} 次 -2014：暂停自动试探，"
+              "等待人工确认后点击「立即同步」", flush=True)
+        self._solving = False
+        if self.wake_event is not None:
+            self.wake_event.set()
+
+    def _start_unknown_risk_backoff(self, account, code):
+        """-2041：不反复操作 UI，进入持久化、可跨重启的递增冷却。"""
+        from sub import runtime_state
+
+        # 该错误在一个账号上连续出现时，_risk_streak 会快速累积；
+        # 30 分钟起步，逐次翻倍，最长 6 小时。成功爬到数据后清零。
+        exponent = min(max(0, self._risk_streak - 1), 4)
+        delay = min(21600, 1800 * (2 ** exponent))
+        delay = int(delay + random.uniform(0, 30))
+        until = time.time() + delay
+        runtime_state.save_backoff(until, code, self._risk_streak)
+        if account:
+            self._deferred_until[account] = until
+        self._status({"type": "error",
+                      "message": f"文章接口限制（{code}），冷却 {delay/60:.0f} 分钟"})
+        print(f"[sync] {code}：文章接口持续受限，暂停自动导航/识图和高频请求；"
+              f"第 {self._risk_streak} 次，冷却 {delay/60:.1f} 分钟，"
+              "期间零请求。可在确认客户端文章可读后手动点击「立即同步」提前重试",
+              flush=True)
+        self._notify_manual_once(
+            "微信读书文章接口暂时受限，已自动降低重试频率；无需反复点击立即同步")
+        self._solving = False
+        if self.wake_event is not None:
+            self.wake_event.set()
+
+    def _start_risk_recovery(self, account=None, code=None):
         """启动/确保风控恢复流程在跑：打开客户端 -> 导航触发校验 -> 自动作答。
 
         每次风控触发都调用；求解线程未结束时不重复启动，
@@ -233,6 +657,15 @@ class Crawl:
             print("[sync] 检测到求解线程已结束但状态未复位，重新拉起",
                   flush=True)
             self._solving = False
+        if code == -2014:
+            # -2014 既可能是纯频率限制，也可能伴随客户端验证/文章无法
+            # 加载。先做一次有界 UI 检查，只有“导航链路正常、截图可用、
+            # 确认没有弹窗”才使用指数退避；不能再固定宣称无弹窗。
+            self._start_rate_limit_recovery(account, code)
+            return
+        if code == -2041:
+            self._start_unknown_risk_backoff(account, code)
+            return
         opened = _open_weread()
         if not opened:
             print("[sync] 打开微信读书失败，60s 后重试", flush=True)
@@ -310,13 +743,23 @@ class Crawl:
                         retry.set()
                 threading.Thread(target=_hidden_later, daemon=True).start()
                 return
+            existing_captcha = False
             try:
-                from sub.weread_ui import navigate_async
-                if account:
-                    print(f"[sync] 自动导航将搜索公众号：{account}", flush=True)
-                navigate_async(account_name=account)
-            except Exception as exc:
-                print(f"[sync] 自动导航不可用：{exc}", flush=True)
+                from sub.captcha_solver import captcha_visible_now
+                existing_captcha = captcha_visible_now()
+            except Exception:
+                pass
+            if existing_captcha:
+                print("[sync] 检测到当前已有人机校验，跳过导航，直接启动作答",
+                      flush=True)
+            else:
+                try:
+                    from sub.weread_ui import navigate_async
+                    if account:
+                        print(f"[sync] 自动导航将搜索公众号：{account}", flush=True)
+                    navigate_async(account_name=account)
+                except Exception as exc:
+                    print(f"[sync] 自动导航不可用：{exc}", flush=True)
         if _env_bool("WEREAD_AUTO_CAPTCHA", True):
             try:
                 from sub.captcha_solver import (
@@ -447,26 +890,36 @@ class Crawl:
                 self._status({"type": "start"})
                 result = self._sync(store)
                 self.risk_hit = False
+                self._last_cycle_risk = False
+                try:
+                    from sub import runtime_state
+                    runtime_state.clear_manual_required()
+                    runtime_state.clear_backoff()
+                except Exception:
+                    pass
                 self._maybe_follow_accounts()
                 return result
         except RiskControl as exc:
             first_hit = not self.risk_hit
             print(f"[sync] 触发风控，暂停同步：{exc}", flush=True)
             self.risk_hit = True
-            # 120s 内再触发视为服务端风控窗口仍热，用于指数退避冷却
-            if time.time() - self._cycle_started < 120:
+            # 同一轮快速失败，或上一轮已处于风控冷却，都算连续限流；
+            # 否则 15 分钟退避后会被误重置为第 1 次，永远固定 15 分钟。
+            if (time.time() - self._cycle_started < 120
+                    or getattr(self, "_last_cycle_risk", False)):
                 self._risk_streak += 1
             else:
                 self._risk_streak = 1
+            self._last_cycle_risk = True
             crawler = getattr(self, "_crawler", None)
             account = getattr(crawler, "current_account", None) if crawler else None
             if first_hit:
-                self._start_risk_recovery(account)
+                self._start_risk_recovery(account, code=exc.code)
             else:
                 # 再次触发：上次判定"通过"过早或又出了新校验，
                 # 重新拉起导航+求解（上一轮线程已结束才会走到这里）
                 print("[sync] 风控再次触发，重新拉起校验流程", flush=True)
-                self._start_risk_recovery(account)
+                self._start_risk_recovery(account, code=exc.code)
                 self._status({"type": "error", "message": str(exc)})
             return {"new_articles": 0}
         except RuntimeError as exc:
@@ -487,14 +940,31 @@ class Crawl:
             self._account_failures[title] = 0
             self._deferred_until.pop(title, None)
             self._risk_streak = 0
+            self._last_cycle_risk = False
             self._hidden_global_hits = 0
+            try:
+                from sub import runtime_state
+                runtime_state.clear_backoff()
+            except Exception:
+                pass
             return 0.0
         until = self._deferred_until.get(title, 0.0)
         return max(0.0, until - time.time())
 
     def _sync(self, store):
+        from sub import runtime_state
+
         crawler = Crawler(WeReadSession(), store=store)
         self._crawler = crawler
+
+        def _activity(phase, **fields):
+            now = time.time()
+            # 请求开始/每页完成都更新；高频文章回调由 _status 节流。
+            if phase == "articles-request" or now - getattr(self, "_last_activity_hb", 0) >= 10:
+                self._last_activity_hb = now
+                runtime_state.write_heartbeat(phase, **fields)
+
+        crawler.on_activity = _activity
         result = crawler.sync(
             max_pages=int(os.getenv("WEREAD_MAX_PAGES", "0")),
             with_content=_env_bool("WEREAD_WITH_CONTENT", False),
@@ -599,6 +1069,9 @@ class Crawl:
             print(f"[sync] 补录文章链接 {len(ids)} 篇", flush=True)
             fixed = 0
             for index, aid in enumerate(ids, 1):
+                if index % 10 == 0:
+                    from sub import runtime_state
+                    runtime_state.write_heartbeat("repair-links", index=index)
                 try:
                     link = client.article_link(aid)
                 except RiskControl as exc:

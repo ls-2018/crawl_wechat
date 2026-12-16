@@ -89,6 +89,8 @@ class Crawler:
         self.current_account = None
         self._link_fetcher = None
         self._on_article = None
+        # 长历史采集的真实进度心跳；sub app 注入，CLI 为空操作。
+        self.on_activity = None
         self._art_position = ""
         self._art_added = 0
 
@@ -481,7 +483,13 @@ class Crawler:
             while max_pages <= 0 or pages < max_pages:
                 if budget["limited"] and budget["remaining"] <= 0:
                     break
+                if self.on_activity is not None:
+                    self.on_activity("articles-request", account=self.current_account,
+                                     page=pages + 1, offset=offset)
                 articles, groups = self.client.articles_page(book_id, offset=offset)
+                if self.on_activity is not None:
+                    self.on_activity("page", account=self.current_account,
+                                     page=pages + 1, groups=groups)
                 if groups == 0:
                     if is_backfill:
                         self.store.mark_backfilled(book_id)

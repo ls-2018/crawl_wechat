@@ -183,9 +183,20 @@ class CrawlApp:
         ]
         atexit.register(self._shutdown)
         self._stopping = False
+        self._process_started = {id(p): time.monotonic() for p in self.processes}
+        self._web_health_failures = 0
+        self._last_web_health = 0.0
+        self.stall_timeout = max(
+            120, int(os.getenv("WEREAD_SYNC_STALL_SECONDS", "900")))
 
     def _shutdown(self):
         self._stopping = True
+        try:
+            from sub import runtime_state
+            runtime_state.clear_sync_requested()
+            runtime_state.mark_clean_quit()
+        except Exception:
+            pass
         for process in self.processes:
             if process.is_alive():
                 process.terminate()
@@ -214,49 +225,140 @@ class CrawlApp:
         except Exception:
             os._exit(0)
 
+    def _new_process(self, name):
+        if name == "weread-sync":
+            return multiprocessing.Process(
+                target=run_crawl,
+                args=(self.queue, self.status_queue, self.wake_event),
+                name="weread-sync",
+            )
+        return multiprocessing.Process(
+            target=run_server, args=(self.queue, WEB_PORT),
+            name="wechat-web",
+        )
+
+    def _replace_process(self, index, reason, terminate=False):
+        old = self.processes[index]
+        print(f"[main] 重启子进程 {old.name}：{reason}", flush=True)
+        if terminate and old.is_alive():
+            old.terminate()
+            old.join(timeout=5)
+            if old.is_alive():
+                old.kill()
+                old.join(timeout=2)
+        try:
+            new = self._new_process(old.name)
+            new.start()
+            self.processes[index] = new
+            self._process_started[id(new)] = time.monotonic()
+            if old.name == "weread-sync":
+                # 旧求解线程/延迟唤醒可能留下 set 状态，新进程重新决策。
+                self.wake_event.clear()
+            print(f"[main] 子进程 {new.name} 已重启（pid={new.pid}）", flush=True)
+            return True
+        except Exception as exc:
+            print(f"[main] 重启子进程失败：{exc}", flush=True)
+            return False
+
+    def _sync_stalled(self, process):
+        from sub import runtime_state
+
+        hb = runtime_state.read_heartbeat()
+        if not hb or hb.get("pid") != process.pid:
+            # 新进程尚未写心跳时给它启动宽限期。
+            started = self._process_started.get(id(process), time.monotonic())
+            return time.monotonic() - started > self.stall_timeout
+        try:
+            if hb.get("mono") is not None:
+                # 不受系统时间修改影响；休眠唤醒后也不易误判。
+                age = time.monotonic() - float(hb["mono"])
+                if age < 0:
+                    return False
+            else:
+                age = time.time() - float(hb.get("ts") or 0)
+        except (TypeError, ValueError):
+            return True
+        return age > self.stall_timeout
+
+    def _web_healthy(self):
+        import urllib.request
+
+        try:
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{WEB_PORT}/health", timeout=5) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
     def _watch_processes(self):
-        """子进程崩溃自动拉起（用户退出时 _stopping=True 不再重启）。"""
+        """守护崩溃、同步卡死和 Web 假活；正常退出时不再重启。"""
         while not getattr(self, "_stopping", False):
             time.sleep(20)
             if getattr(self, "_stopping", False):
                 return
-            for index, process in enumerate(self.processes):
-                if process.is_alive():
+            try:
+                from sub import runtime_state
+                runtime_state.write_main_heartbeat("watchdog")
+            except Exception:
+                pass
+            for index, process in enumerate(list(self.processes)):
+                if not process.is_alive():
+                    code = process.exitcode
+                    print(f"[main] 子进程 {process.name} 退出（code={code}），"
+                          "5s 后自动重启", flush=True)
+                    time.sleep(5)
+                    if not getattr(self, "_stopping", False):
+                        self._replace_process(index, f"exit={code}")
                     continue
-                code = process.exitcode
-                print(f"[main] 子进程 {process.name} 退出（code={code}），"
-                      "5s 后自动重启", flush=True)
-                time.sleep(5)
-                if getattr(self, "_stopping", False):
-                    return
-                try:
-                    if process.name == "weread-sync":
-                        new_process = multiprocessing.Process(
-                            target=run_crawl,
-                            args=(self.queue, self.status_queue, self.wake_event),
-                            name="weread-sync",
-                        )
-                    else:
-                        new_process = multiprocessing.Process(
-                            target=run_server, args=(self.queue, WEB_PORT),
-                            name="wechat-web",
-                        )
-                    new_process.start()
-                    self.processes[index] = new_process
-                    print(f"[main] 子进程 {new_process.name} 已重启"
-                          f"（pid={new_process.pid}）", flush=True)
-                except Exception as exc:
-                    print(f"[main] 重启子进程失败：{exc}", flush=True)
+                if process.name == "weread-sync" and self._sync_stalled(process):
+                    self._replace_process(
+                        index,
+                        f"超过 {self.stall_timeout}s 无进展（心跳过期）",
+                        terminate=True,
+                    )
+            # Web 端口可连接但 Flask 假死时，进程存活检查无法发现。
+            now = time.monotonic()
+            if now - self._last_web_health >= 60:
+                self._last_web_health = now
+                if self._web_healthy():
+                    self._web_health_failures = 0
+                else:
+                    self._web_health_failures += 1
+                    print("[main] Web /health 连续失败 "
+                          f"{self._web_health_failures} 次", flush=True)
+                    if self._web_health_failures >= 3:
+                        for index, process in enumerate(self.processes):
+                            if process.name == "wechat-web":
+                                self._replace_process(
+                                    index, "health 连续 3 次失败", terminate=True)
+                                break
+                        self._web_health_failures = 0
 
     def start(self):
         signal.signal(signal.SIGINT, self._on_signal)
         signal.signal(signal.SIGTERM, self._on_signal)
+        try:
+            from sub import runtime_state
+            runtime_state.write_main_heartbeat("starting")
+        except Exception:
+            pass
         for process in self.processes:
             process.start()
         print(f"[main] Web 已启动：http://127.0.0.1:{WEB_PORT}", flush=True)
         threading.Thread(target=self._watch_processes, daemon=True).start()
+
+        def _install_supervisor():
+            try:
+                from sub.supervisor import ensure_installed
+                if ensure_installed():
+                    print("[main] 异常退出看护已启用", flush=True)
+            except Exception as exc:
+                print(f"[main] 异常退出看护未启用：{exc}", flush=True)
+
+        threading.Thread(target=_install_supervisor, daemon=True).start()
         if run_floating(
-            self.status_queue, self.wake_event, self.processes, WEB_PORT
+            self.status_queue, self.wake_event, self.processes, WEB_PORT,
+            owner=self,
         ):
             return
         try:
@@ -275,6 +377,13 @@ if __name__ == "__main__":
             file=sys.stderr,
         )
         sys.exit(1)
+
+    # 拿到锁的才是真正的新实例：用户手动打开后恢复异常保活语义。
+    try:
+        from sub import runtime_state
+        runtime_state.consume_clean_quit()
+    except Exception:
+        pass
 
     # 启动数据库定时备份（每小时，最多 10 份）
     from weread_crawler import backup
