@@ -39,11 +39,34 @@ def _log_dead_account(title, book_id):
 
 
 class _LinkFetcher:
-    """并发获取文章真实链接（正文页 og:url），每个工作线程独立会话。"""
+    """并发获取文章真实链接；全局限速，风控时立即停止整批。"""
 
-    def __init__(self, workers=4):
+    def __init__(self, workers=4, min_interval=1.5):
         self.workers = max(1, int(workers))
+        self.min_interval = max(0.0, float(min_interval or 0))
         self._local = threading.local()
+        self._rate_lock = threading.Lock()
+        self._next_request_at = 0.0
+        self._risk = None
+
+    def _throttle(self):
+        if self.min_interval <= 0:
+            return
+        with self._rate_lock:
+            now = time.monotonic()
+            wait = max(0.0, self._next_request_at - now)
+            self._next_request_at = max(now, self._next_request_at) + self.min_interval
+        if wait > 0:
+            time.sleep(wait)
+
+    def _record_risk(self, exc):
+        code = getattr(exc, "code", None)
+        if code in (-2014, -2041):
+            with self._rate_lock:
+                if self._risk is None:
+                    self._risk = exc
+            return True
+        return False
 
     def _client(self):
         client = getattr(self._local, "client", None)
@@ -55,19 +78,53 @@ class _LinkFetcher:
         return client
 
     def fetch(self, review_id):
-        """单篇取链接；失败留空，交由每轮同步结束后的补链接任务兜底。"""
+        """单篇取链接；普通失败留空，风控必须抛给主流程暂停所有请求。"""
+        if self._risk is not None:
+            return ""
+        self._throttle()
+        if self._risk is not None:
+            return ""
         try:
             return self._client().article_link(review_id)
         except Exception as exc:
+            if self._record_risk(exc):
+                raise
             _log(f"    链接获取失败 {review_id}: {exc}")
             return ""
 
     def fetch_many(self, review_ids):
-        """并发取一批链接，返回与入参顺序一致的链接列表。"""
+        """并发取一批链接；遇到风控不再启动队列中的剩余任务。"""
+        review_ids = list(review_ids)
+        if not review_ids:
+            return []
         if self.workers <= 1:
-            return [self.fetch(rid) for rid in review_ids]
+            results = []
+            for rid in review_ids:
+                if self._risk is not None:
+                    break
+                results.append(self.fetch(rid))
+            results.extend([""] * (len(review_ids) - len(results)))
+            if self._risk is not None:
+                raise self._risk
+            return results
+        results = [""] * len(review_ids)
         with ThreadPoolExecutor(max_workers=self.workers) as pool:
-            return list(pool.map(self.fetch, review_ids))
+            futures = {}
+            for index, rid in enumerate(review_ids):
+                if self._risk is not None:
+                    break
+                futures[pool.submit(self.fetch, rid)] = index
+            for future, index in futures.items():
+                try:
+                    results[index] = future.result()
+                except Exception as exc:
+                    # 取消尚未开始的任务，避免继续并发撞风控。
+                    for pending in futures:
+                        pending.cancel()
+                    raise
+        if self._risk is not None:
+            raise self._risk
+        return results
 
 
 class Crawler:
@@ -77,14 +134,22 @@ class Crawler:
         self.client = WeReadClient(session)
         self.store = store or open_store()
         self.page_interval = config.DEFAULT_PAGE_INTERVAL if page_interval is None else page_interval
-        self.content_interval = (
-            config.DEFAULT_CONTENT_INTERVAL if content_interval is None else content_interval
+        configured_content_interval = (
+            config.DEFAULT_CONTENT_INTERVAL if content_interval is None
+            else content_interval
         )
+        # SAVE_CONTEXT 会在“正文：关”时仍逐篇请求正文；0 间隔曾造成
+        # 每分钟数十次 content 请求并触发 -2014。默认至少 2 秒。
+        self.content_interval = max(
+            2.0, float(configured_content_interval or 0))
         self.account_interval = (
             config.DEFAULT_ACCOUNT_INTERVAL if account_interval is None else account_interval
         )
-        # 并发取链接的线程数，0 为关闭（链接留空，交给补链接任务）
-        self.link_workers = int(os.getenv("WEREAD_LINK_WORKERS", "20"))
+        # 链接预取曾使用 20 线程且没有全局间隔，正文接口容易触发 -2014。
+        # 0 为关闭（链接留空，交给补链接任务）。
+        self.link_workers = int(os.getenv("WEREAD_LINK_WORKERS", "2"))
+        self.link_min_interval = float(
+            os.getenv("WEREAD_LINK_MIN_INTERVAL", "1.5") or "1.5")
         # 当前正在爬的公众号名，触发风控时供自动导航搜索定位
         self.current_account = None
         self._link_fetcher = None
@@ -208,12 +273,18 @@ class Crawler:
         """模拟人类节奏的随机等待：中位数≈基础间隔，多数偏短、偶发长停顿。"""
         if not seconds or seconds <= 0:
             return
+        # 配置 2 秒下的随机因子可能低于 1，实际等待会偏短；保留下限，
+        # 避免“最小间隔”名存实亡。
+        if label == "正文缓冲":
+            seconds = max(2.0, seconds)
         # 对数正态分布：比均匀分布更像人的行为——大部分偏快，偶尔拖长
         actual = seconds * random.lognormvariate(0, 0.45)
         # 偶尔像人一样停下来看一会儿内容（~12% 概率的长停顿）
         if random.random() < 0.12:
             actual = max(actual, seconds * random.uniform(2.0, 3.0))
         actual = min(actual, seconds * 3.0)
+        if label == "正文缓冲":
+            actual = max(2.0, actual)
         _log(f"    {label} {actual:.1f}s")
         time.sleep(actual)
 
@@ -546,7 +617,8 @@ class Crawler:
                 # 入库前并发预取真实链接（正文页 og:url），标题与链接合一行打印
                 if new_items and self.link_workers > 0 and not (with_content or config.SAVE_CONTEXT):
                     if self._link_fetcher is None:
-                        self._link_fetcher = _LinkFetcher(self.link_workers)
+                        self._link_fetcher = _LinkFetcher(
+                            self.link_workers, self.link_min_interval)
                     links = self._link_fetcher.fetch_many(
                         [i["review_id"] for i in new_items]
                     )

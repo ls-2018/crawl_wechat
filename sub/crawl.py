@@ -97,6 +97,7 @@ class Crawl:
         self._solver_thread = None
         # 连续快速再触发风控的次数：服务端风控窗口热着时指数退避冷却
         self._risk_streak = 0
+        self._last_risk_at = 0.0
         self._hidden_global_hits = 0
         self._cycle_started = 0.0
         # 全部公众号历史补完标记：补完后轮扫间隔切到 DONE_SYNC_INTERVAL
@@ -287,34 +288,30 @@ class Crawl:
                 # 忽略过期的延迟唤醒（求解仍在进行时继续等），
                 # 避免旧风险周期的重试定时器提前恢复请求
                 print("[sync] 风控未解除，暂停所有请求，等待校验通过…", flush=True)
-                if self.wake_event is not None:
-                    # 超时兜底：即使求解线程异常退出/回调丢失/导航卡死，
-                    # 也不能无限等待。到点若仍在求解，跳过本轮等待，
-                    # 由下一轮 sync_once 重新检测风控并恢复。
-                    wait_timeout = max(60, RISK_RETRY_INTERVAL) * 4
-                    while True:
-                        awakened = self._wait_with_heartbeat(
-                            wait_timeout, "risk-wait")
-                        if awakened:
-                            if not self._solving:
-                                break
-                            print("[sync] 收到唤醒但求解仍在进行，继续等待",
-                                  flush=True)
-                            continue
-                        print(f"[sync] 等待校验结果超过 {wait_timeout}s，"
-                              "检查求解线程状态", flush=True)
-                        solver = self._solver_thread
-                        if solver is not None and solver.is_alive():
-                            # 求解仍在进行（不设轮数上限时可能较久）：
-                            # 不能启动第二个求解线程，继续等它结束
-                            print("[sync] 求解线程仍在运行，继续等待", flush=True)
-                            continue
-                        print("[sync] 求解线程已结束但未唤醒，"
-                              "复位状态并重新同步", flush=True)
-                        self._solving = False
+                # 不使用 multiprocessing.Event.wait/set：它的 Condition 信号量
+                # 曾在验证完成收尾时卡住，导致心跳停止且不再发请求。
+                # 这里只等待本进程求解线程的内存状态，并独立写心跳。
+                wait_timeout = max(60, RISK_RETRY_INTERVAL) * 4
+                while True:
+                    deadline = time.monotonic() + wait_timeout
+                    while self._solving and time.monotonic() < deadline:
+                        runtime_state.write_heartbeat("risk-wait")
+                        time.sleep(min(5.0, max(
+                            0.0, deadline - time.monotonic())))
+                    if not self._solving:
                         break
-                else:
-                    time.sleep(max(60, RISK_RETRY_INTERVAL))
+                    print(f"[sync] 等待校验结果超过 {wait_timeout}s，"
+                          "检查求解线程状态", flush=True)
+                    solver = self._solver_thread
+                    if solver is not None and solver.is_alive():
+                        # 求解仍在进行（不设轮数上限时可能较久）：
+                        # 不能启动第二个求解线程，继续等它结束
+                        print("[sync] 求解线程仍在运行，继续等待", flush=True)
+                        continue
+                    print("[sync] 求解线程已结束但未更新状态，"
+                          "复位状态并重新同步", flush=True)
+                    self._solving = False
+                    break
                 continue
             if self.wake_event is not None:
                 wait_seconds = timeout
@@ -435,7 +432,7 @@ class Crawl:
         solve = {}
         try:
             if not _open_weread():
-                print("[sync] -2014：无法打开微信读书，不能确认是否存在校验；"
+                print(f"[sync] {code}：无法打开微信读书，不能确认是否存在校验；"
                       "60s 后重试", flush=True)
                 self._status({"type": "error",
                               "message": "无法打开微信读书，稍后重试"})
@@ -452,21 +449,28 @@ class Crawl:
                     hidden = False
             if hidden:
                 self._hidden_global_hits += 1
-                print("[sync] -2014：微信读书最小化/不在当前桌面或屏幕休眠，"
+                print(f"[sync] {code}：微信读书最小化/不在当前桌面或屏幕休眠，"
                       "不恢复窗口、不导航、不点击；10 分钟后再检查", flush=True)
                 self._status({"type": "error",
                               "message": "请打开微信读书窗口完成验证；保持最小化时不会自动操作"})
                 self._notify_manual_once(
                     "请打开微信读书窗口并确认文章可正常阅读；完成后点击立即同步")
+                hidden_until = time.time() + 600
+                runtime_state.save_backoff(hidden_until, code, self._risk_streak)
                 if account:
                     self._account_failures[account] = \
                         self._account_failures.get(account, 0) + 1
-                    self._deferred_until[account] = time.time() + 600
+                    self._deferred_until[account] = hidden_until
                 if self._wait_for_visible_window(600):
-                    print("[sync] -2014：微信读书窗口已恢复可见，"
-                          "提前结束隐藏等待", flush=True)
-                self._finish_rate_recovery(account, 0, "hidden")
-                return
+                    print(f"[sync] {code}：微信读书窗口已恢复可见；"
+                          "先做弹窗检查，不直接重放文章请求", flush=True)
+                    # 窗口刚恢复时页面可能仍在重建，且接口侧冷却尚未结束。
+                    self._sleep_with_heartbeat(15, "rate-window-stabilize")
+                    # 接口冷却在确认无弹窗后执行；若已有弹窗，下面的
+                    # 检测和作答仍然立即进行，不被冷却 delays 阻塞。
+                else:
+                    self._finish_rate_recovery(account, 0, "hidden")
+                    return
 
             # 关键：弹窗可能已经盖在当前页面。先只读检测并直接作答，
             # 绝不能先执行“返回首页/搜索公众号”，否则会与求解器抢鼠标。
@@ -475,28 +479,28 @@ class Crawl:
                 from sub.captcha_solver import captcha_visible_now
                 existing_captcha = captcha_visible_now()
             except Exception as exc:
-                print(f"[sync] -2014：现有弹窗预检异常，继续有界导航：{exc}",
+                print(f"[sync] {code}：现有弹窗预检异常，继续有界导航：{exc}",
                       flush=True)
             if existing_captcha:
                 nav.update(reason="captcha", captcha=True, captcha_seen=True,
                            navigation_ok=False, page_reached=False)
-                print("[sync] -2014：检测到当前已有人机校验，跳过导航并直接作答",
+                print(f"[sync] {code}：检测到当前已有人机校验，跳过导航并直接作答",
                       flush=True)
             elif _env_bool("WEREAD_AUTO_NAVIGATE", True):
                 try:
                     from sub.weread_ui import navigate_to_verification
                     if account:
-                        print(f"[sync] -2014：未发现现有弹窗，导航到公众号"
+                        print(f"[sync] {code}：未发现现有弹窗，导航到公众号"
                               f"「{account}」检查验证入口", flush=True)
                     navigate_to_verification(account_name=account, outcome=nav)
                 except Exception as exc:
                     nav.update(reason="navigation_failed", detail=str(exc)[:300])
-                    print(f"[sync] -2014：导航异常：{exc}", flush=True)
+                    print(f"[sync] {code}：导航异常：{exc}", flush=True)
             else:
                 nav.update(reason="navigate_disabled", navigation_ok=True)
 
             if nav.get("reason") == "captcha" or nav.get("captcha"):
-                print("[sync] -2014：开始自动识别并提交人机校验", flush=True)
+                print(f"[sync] {code}：开始自动识别并提交人机校验", flush=True)
 
             navigation_ok = bool(nav.get("navigation_ok")) \
                 or nav.get("reason") == "navigate_disabled"
@@ -516,7 +520,7 @@ class Crawl:
 
             if ok:
                 delay = min(random.uniform(30, 60), 60)
-                print(f"[sync] -2014：验证已通过，{delay:.0f}s 后尝试同步；"
+                print(f"[sync] {code}：验证已通过，{delay:.0f}s 后尝试同步；"
                       "连续风控计数待实际爬取成功后清零", flush=True)
                 self._status({"type": "done",
                               "message": "验证已通过，稍后继续同步"})
@@ -536,19 +540,28 @@ class Crawl:
             no_dialog = (reason == "no_dialog" and navigation_ok
                          and bool(nav.get("page_reached")))
             if no_dialog:
-                if self._risk_streak >= 3:
+                if code == -2014 and self._risk_streak >= 3:
                     self._enter_manual_verification(
                         code, "连续 3 次 -2014；已完成导航和截图检查，未发现弹窗")
                     return
-                delay = self._rate_backoff_delay()
+                if code == -2041:
+                    # -2041 也可能由进入公众号后才出现的验证弹窗解除；
+                    # 只有真实完成导航/截图且无弹窗，才使用长冷却。
+                    exponent = min(max(0, self._risk_streak - 1), 4)
+                    delay = min(21600, 1800 * (2 ** exponent))
+                    delay = int(delay + random.uniform(0, 30))
+                else:
+                    delay = self._rate_backoff_delay()
+                    since_risk = time.time() - self._last_risk_at
+                    delay += max(0, RISK_RETRY_INTERVAL - since_risk)
                 until = time.time() + delay
                 runtime_state.save_backoff(until, code, self._risk_streak)
                 if account:
                     self._deferred_until[account] = until
                     self._account_failures[account] = \
                         self._account_failures.get(account, 0) + 1
-                print(f"[sync] -2014：导航及截图检查正常，未检测到校验弹窗；"
-                      f"第 {self._risk_streak} 次连续限流，退避 "
+                print(f"[sync] {code}：导航及截图检查正常，未检测到校验弹窗；"
+                      f"第 {self._risk_streak} 次连续限制，退避 "
                       f"{delay/60:.1f} 分钟，期间零请求，到期自动重试", flush=True)
                 if self._risk_streak >= 3:
                     self._notify_rate_limit(delay)
@@ -565,10 +578,21 @@ class Crawl:
                 self._enter_manual_verification(
                     code, f"自动验证未确认（{reason}）：{detail}")
                 return
-            delay = 300
+            if code == -2041 and reason == "no_dialog":
+                # 理论上不会进入：-2041 的 no_dialog 已在上面长冷却分支处理。
+                delay = min(21600, 1800 * 2 ** min(
+                    max(0, self._risk_streak - 1), 4))
+            else:
+                delay = 300
             if reason == "hidden":
                 delay = 600
-            print(f"[sync] -2014：未能确认校验状态（原因={reason}"
+            # 必须持久化冷却：工作线程结束会立刻唤醒主循环；若只在线程内
+            # sleep，醒来后仍会马上再请求一次，形成每 5 分钟的无效试探。
+            until = time.time() + delay
+            runtime_state.save_backoff(until, code, self._risk_streak)
+            if account:
+                self._deferred_until[account] = until
+            print(f"[sync] {code}：未能确认校验状态（原因={reason}"
                   f"{('；' + detail) if detail else ''}），不按“无弹窗”处理；"
                   f"{delay}s 后重试。请检查辅助功能/屏幕录制权限及微信读书窗口",
                   flush=True)
@@ -578,10 +602,21 @@ class Crawl:
             })
             self._notify_manual_once(
                 "无法自动检查微信读书验证状态，请确认窗口可见，并检查辅助功能与屏幕录制权限")
+            if reason in {"navigation_failed", "ax_unavailable",
+                          "no AX window", "helper_unavailable"}:
+                now = time.time()
+                if now - getattr(self, "_ax_settings_opened_at", 0) >= 1800:
+                    self._ax_settings_opened_at = now
+                    subprocess.Popen([
+                        "open",
+                        "x-apple.systempreferences:com.apple.settings.privacy?Privacy_Accessibility",
+                    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    print("[sync] 已打开辅助功能设置：请勾选「微信公众号」，"
+                          "然后完全退出并重新打开 app", flush=True)
             self._sleep_with_heartbeat(delay, "rate-check-retry")
             self._finish_rate_recovery(account, delay, reason, detail)
         except Exception as exc:
-            print(f"[sync] -2014 恢复流程异常：{exc}", flush=True)
+            print(f"[sync] {code} 恢复流程异常：{exc}", flush=True)
             try:
                 self._sleep_with_heartbeat(60, "rate-recovery-error")
             except Exception:
@@ -657,14 +692,11 @@ class Crawl:
             print("[sync] 检测到求解线程已结束但状态未复位，重新拉起",
                   flush=True)
             self._solving = False
-        if code == -2014:
-            # -2014 既可能是纯频率限制，也可能伴随客户端验证/文章无法
-            # 加载。先做一次有界 UI 检查，只有“导航链路正常、截图可用、
-            # 确认没有弹窗”才使用指数退避；不能再固定宣称无弹窗。
+        if code in (-2014, -2041):
+            # 两种错误都可能在进入公众号后才弹出图片验证；实测 -2041
+            # 完成验证后文章接口立即恢复。先检测/导航/识图，只有确认
+            # 无弹窗或无法确认时才退避，不能直接跳过验证。
             self._start_rate_limit_recovery(account, code)
-            return
-        if code == -2041:
-            self._start_unknown_risk_backoff(account, code)
             return
         opened = _open_weread()
         if not opened:
@@ -911,6 +943,7 @@ class Crawl:
             else:
                 self._risk_streak = 1
             self._last_cycle_risk = True
+            self._last_risk_at = time.time()
             crawler = getattr(self, "_crawler", None)
             account = getattr(crawler, "current_account", None) if crawler else None
             if first_hit:
@@ -1111,8 +1144,31 @@ class Crawl:
         })
 
 
+def _watch_sync_intent(local_event):
+    """把用户的新同步意图转为进程内事件，避免使用跨进程 Condition 锁。"""
+    from sub import runtime_state
+
+    last = runtime_state.sync_intent_updated_at()
+    while True:
+        time.sleep(1.0)
+        try:
+            updated = runtime_state.sync_intent_updated_at()
+            if updated > last:
+                last = updated
+                local_event.set()
+        except Exception:
+            # 状态文件偶发读写失败不应终止监听；下一秒继续。
+            pass
+
+
 def run_crawl(queue=None, status_queue=None, wake_event=None):
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    if wake_event is not None:
+        local_event = threading.Event()
+        threading.Thread(
+            target=_watch_sync_intent, args=(local_event,),
+            name="sync-intent-watch", daemon=True).start()
+        wake_event = local_event
     Crawl(queue, status_queue=status_queue, wake_event=wake_event).run()
 
 

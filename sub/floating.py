@@ -842,7 +842,7 @@ class FloatingApp:
             runtime_state.mark_sync_requested("floating")
         except Exception:
             pass
-        self.wake_event.set()
+        # sync 子进程通过 intent 文件唤醒；不要在这里获取跨进程事件锁。
         self.status_text = "等待同步…"
         self.dot_color = NSColor.colorWithCalibratedRed_green_blue_alpha_(
             0.96, 0.62, 0.04, 1.0

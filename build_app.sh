@@ -22,7 +22,7 @@ ARCH="$(uname -m)"
 if [ "$ARCH" != "arm64" ]; then
   echo "[build] 当前架构 $ARCH，脚本内置的是 arm64 运行时，请改 RUNTIME_FILE"; exit 1
 fi
-
+rm -rf ${OUT} || true
 # ---------- 1. 下载/缓存独立 Python 运行时 ----------
 mkdir -p "$CACHE_DIR"
 if [ ! -f "$CACHE_DIR/$RUNTIME_FILE" ]; then
@@ -31,6 +31,8 @@ if [ ! -f "$CACHE_DIR/$RUNTIME_FILE" ]; then
 fi
 
 # ---------- 2. 组装 bundle ----------
+# 上一版可能把 __pycache__ 设为只读，替换前先恢复写权限。
+[ -d "$APP" ] && chmod -R u+w "$APP" 2>/dev/null || true
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$RES"
 
@@ -55,6 +57,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 		<key>WEREAD_LAUNCH</key><string>1</string>
 		<key>PYTHONNOUSERSITE</key><string>1</string>
 		<key>PYTHONDONTWRITEBYTECODE</key><string>1</string>
+		<key>PYTHONPYCACHEPREFIX</key><string>$HOME/.wechat_crawler/run/pycache</string>
 	</dict>
 </dict>
 </plist>
@@ -128,8 +131,13 @@ iconutil -c icns /tmp/wxicon.iconset -o "$RES/AppIcon.icns" 2>/dev/null \
 # ---------- 3. python 作为 bundle 主程序（无脚本中转，TCC 直接归属 app） ----------
 # sitecustomize：由 LSEnvironment 的 WEREAD_LAUNCH 触发，引导运行 main.py 并重定向日志
 cat > "$RES/runtime/lib/python3.12/site-packages/sitecustomize.py" <<'SITESITE'
-import os
 import sys
+
+# 必须在任何业务模块导入前关闭字节码写入；否则首次启动生成 __pycache__
+# 会改变 bundle 密封资源，导致 codesign 校验失败和 TCC 授权失配。
+sys.dont_write_bytecode = True
+
+import os
 
 # multiprocessing spawn 的子进程（web/爬虫/资源跟踪器）也继承 WEREAD_LAUNCH，
 # 但它们以 python -c 启动（argv[0] == '-c'）；登录态失效时的独立登录子进程
@@ -186,6 +194,16 @@ chmod +x "$APP/Contents/MacOS/$APP_NAME"
 # python 沿"二进制所在目录/lib/python3.12"找标准库；相对链接保证 app 移动后仍有效
 ln -sfn "../Resources/runtime/lib" "$APP/Contents/MacOS/lib"
 
+# 解压会改变 .py 的 mtime；若没有匹配的 pyc，首次启动会现场编译并写入
+# bundle，破坏签名和 TCC。签名前统一预编译，运行时全部命中有效缓存。
+echo "[build] 预编译 Python 模块（避免首次运行改写签名资源）"
+"$RES/runtime/bin/python3.12" -m compileall -q -f \
+    "$RES/runtime/lib/python3.12" "$RES/app" 2>/dev/null || true
+# GUI 早期启动可能无视缓存目录环境变量；直接移除缓存目录写权限，
+# 保证任何遗漏的 pyc 重编译都无法改动已签名资源。
+/usr/bin/find "$RES" -type d -name __pycache__ -exec chmod 555 {} + 2>/dev/null || true
+/usr/bin/find "$RES" -type f -name '*.pyc' -exec chmod 444 {} + 2>/dev/null || true
+
 # ---------- 3. 代码签名：优先自签证书（TCC 身份稳定，权限只授一次），失败退回 ad-hoc ----------
 IDENTITY="WeChatMP-Crawler"
 if ! security find-identity -v -p codesigning 2>/dev/null | grep -q "$IDENTITY"; then
@@ -222,8 +240,10 @@ echo "[build] app 构建完成 ($SIZE, 中间产物在 .appbuild/app/, 不进 di
 
 # ---------- 4. 打包 DMG（拖拽安装盘）；dist 只保留 DMG ----------
 echo "[build] 打包 DMG"
+[ -d "$OUT/$APP_NAME.app" ] && chmod -R u+w "$OUT/$APP_NAME.app" 2>/dev/null || true
 rm -rf "$OUT/$APP_NAME.app"   # 清理历史遗留的 dist 内 app
 DMG_STAGE="$CACHE_DIR/dmg-stage"
+[ -d "$DMG_STAGE" ] && chmod -R u+w "$DMG_STAGE" 2>/dev/null || true
 rm -rf "$DMG_STAGE"
 mkdir -p "$DMG_STAGE"
 cp -R "$APP" "$DMG_STAGE/"

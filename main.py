@@ -1,4 +1,9 @@
 # -*- coding: utf-8 -*-
+import sys
+
+# 保持 .app 签名密封：任何运行期模块都不得在 Contents/Resources 写 pyc。
+sys.dont_write_bytecode = True
+
 import atexit
 import multiprocessing
 import os
@@ -251,9 +256,6 @@ class CrawlApp:
             new.start()
             self.processes[index] = new
             self._process_started[id(new)] = time.monotonic()
-            if old.name == "weread-sync":
-                # 旧求解线程/延迟唤醒可能留下 set 状态，新进程重新决策。
-                self.wake_event.clear()
             print(f"[main] 子进程 {new.name} 已重启（pid={new.pid}）", flush=True)
             return True
         except Exception as exc:
@@ -407,7 +409,10 @@ if __name__ == "__main__":
 
         from Quartz import CGPreflightScreenCaptureAccess
 
-        from ApplicationServices import AXIsProcessTrusted
+        from ApplicationServices import (
+            AXIsProcessTrusted,
+            AXIsProcessTrustedWithOptions,
+        )
 
         state_path = Path.home() / ".config" / "weread-crawler" / "tcc_state.json"
         state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -439,6 +444,13 @@ if __name__ == "__main__":
         if not AXIsProcessTrusted():
             print("[main] 缺少辅助功能权限：请在 系统设置 → 隐私与安全性 → "
                   "辅助功能 中勾选本应用", flush=True)
+            try:
+                # 主动触发系统授权请求；仅打开设置页不会生成新的允许记录。
+                AXIsProcessTrustedWithOptions({
+                    "AXTrustedCheckOptionPrompt": True,
+                })
+            except Exception as exc:
+                print(f"[main] 辅助功能授权弹窗不可用：{exc}", flush=True)
             _notify_open(
                 "请在 系统设置→隐私与安全性→辅助功能 中勾选本应用",
                 "x-apple.systempreferences:com.apple.settings.privacy"
