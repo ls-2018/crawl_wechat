@@ -206,8 +206,23 @@ class WeReadClient:
         _log(f"    {method} {_short_url(url)} {response.status_code} {elapsed:.0f} ms")
         if response.status_code == 401:
             raise AuthExpired(f"HTTP 401 {url}")
+        if response.status_code == 429:
+            # HTTP 429 说明微信网关已在限流，直接升级成 RiskControl
+            # 让上层全局暂停，而不是让 _call 原地重试继续撞墙。
+            retry_after = response.headers.get("Retry-After", "2")
+            try:
+                wait_s = min(30.0, max(1.0, float(retry_after)))
+            except ValueError:
+                wait_s = 2.0
+            body = response.text[:200] if hasattr(response, "text") else ""
+            _log(f"    HTTP 429 限流，冷却 {wait_s:.0f}s 后升级 RiskControl：{url}")
+            time.sleep(wait_s)
+            raise RiskControl(
+                f"HTTP 429 Too Many Requests：{url}（Retry-After={wait_s:.0f}s, body={body[:100]}）",
+                code=-429, retriable=False,
+            )
         if response.status_code != 200:
-            retriable = response.status_code == 429 or response.status_code >= 500
+            retriable = response.status_code >= 500
             raise WeReadError(f"HTTP {response.status_code}：{url}", retriable=retriable)
         return response
 

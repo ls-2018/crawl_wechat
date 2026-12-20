@@ -14,7 +14,7 @@ _install_logstamp()
 
 from weread_crawler.api import WeReadClient
 from weread_crawler.crawler import Crawler, FileLock
-from weread_crawler.errors import RiskControl
+from weread_crawler.errors import AuthExpired, RiskControl
 from weread_crawler.session import WeReadSession
 from weread_crawler.store import open_store
 
@@ -27,6 +27,12 @@ def _env_bool(name, default=False):
 
 
 RISK_RETRY_INTERVAL = int(os.getenv("RISK_RETRY_INTERVAL", "180"))
+# 登录态心跳续期间隔（秒）：默认 30 分钟访问一次 /web/shelf 让服务端持续下发新 wr_skey，
+# 防止 24-48h 过期；0 为关闭自动心跳续期
+AUTH_RENEW_INTERVAL = int(os.getenv("WEREAD_AUTH_RENEW_INTERVAL", "1800"))
+# 定期自动清理间隔（秒）：默认 10 分钟清一次过期 context、图片缓存、旧备份，
+# 清理过程中悬浮条「清理」图标会亮旋转环；0 为关闭自动清理
+PERIODIC_CLEANUP_INTERVAL = int(os.getenv("WEREAD_PERIODIC_CLEANUP_INTERVAL", "600"))
 # 全部公众号历史补完之后，每轮全量轮扫的间隔（秒），默认 1 小时
 DONE_SYNC_INTERVAL = int(os.getenv("WEREAD_DONE_SYNC_INTERVAL", "3600"))
 # 深夜安静时段（小时），期间暂停爬取模拟作息；起=止 表示全天不禁用。
@@ -84,6 +90,47 @@ def _open_weread():
     return False
 
 
+def _check_tcc_permissions() -> tuple[bool, bool]:
+    """运行时快速确认 TCC 权限状态。
+
+    返回 (ax_ok, screen_ok)。顺便把最新状态写回 tcc_state 快照，
+    让 main.py 下次启动不会把"用户已经勾上"误认为是"状态没变"。
+    """
+    ax_ok = False
+    sc_ok = False
+    try:
+        from ApplicationServices import AXIsProcessTrusted
+        ax_ok = bool(AXIsProcessTrusted())
+    except Exception:
+        pass
+    try:
+        from Quartz import CGPreflightScreenCaptureAccess
+        sc_ok = bool(CGPreflightScreenCaptureAccess())
+    except Exception:
+        pass
+    # 顺手更新快照（不阻塞爬虫主流程）
+    try:
+        import json as _json
+        from pathlib import Path
+        import time as _time
+        sp = Path.home() / ".config" / "weread-crawler" / "tcc_state.json"
+        st = {}
+        if sp.exists():
+            try:
+                st = _json.loads(sp.read_text())
+            except Exception:
+                pass
+        st["accessibility"] = {"ok": ax_ok, "checked_at": _time.time()}
+        st["screen_capture"] = {"ok": sc_ok, "checked_at": _time.time()}
+        try:
+            sp.write_text(_json.dumps(st))
+        except OSError:
+            pass
+    except Exception:
+        pass
+    return ax_ok, sc_ok
+
+
 class Crawl:
     """定时把微信读书书架里的公众号文章同步到 MySQL。"""
 
@@ -110,6 +157,105 @@ class Crawl:
         self._following = set()
         # 程序启动时默认不爬取：等待用户在悬浮条/Web 点「立即同步」后再开始
         self.paused = True
+        # 登录态心跳续期：后台线程每 AUTH_RENEW_INTERVAL 访问一次 /web/shelf，
+        # 让服务端持续通过 Set-Cookie 下发新的 wr_skey，防止静默过期
+        self._last_auth_renew = 0.0
+        self._start_auth_heartbeat()
+        # 定期自动清理：后台线程每 PERIODIC_CLEANUP_INTERVAL 清一次过期 context、
+        # 图片缓存和旧备份，清理过程中悬浮条「清理」图标会亮旋转环
+        self._last_cleanup = 0.0
+        self._start_periodic_cleanup()
+
+    def _start_auth_heartbeat(self):
+        """后台线程定期访问 /web/shelf，让服务端持续下发新的 wr_skey。"""
+        if AUTH_RENEW_INTERVAL <= 0:
+            return
+
+        def _run():
+            from sub import runtime_state
+            print(f"[auth] 登录态心跳续期线程已启动，间隔 {AUTH_RENEW_INTERVAL}s",
+                  flush=True)
+            while True:
+                # 先做续期，再从上一轮结束时刻算 interval（上一轮结束后再等）
+                try:
+                    session = WeReadSession()
+                    session.load()
+                    cookies = dict(session.cookies) if session.cookies else {}
+                    wr_rt = cookies.get("wr_rt", "")
+                    wr_skey = cookies.get("wr_skey", "")
+                    if not wr_rt and not wr_skey:
+                        print("[auth] 登录态心跳：无 cookie，跳过续期",
+                              flush=True)
+                    else:
+                        result = session.renew()
+                        if result is not None:
+                            self._last_auth_renew = time.time()
+                            print(f"[auth] 登录态心跳续期成功"
+                                  f"（vid={result.get('userVid', '')[:6]}）",
+                                  flush=True)
+                        else:
+                            print("[auth] 登录态心跳续期失败："
+                                  "wr_rt/wr_skey 都已过期", flush=True)
+                            runtime_state.write_heartbeat("auth-expired")
+                except Exception as exc:
+                    print(f"[auth] 登录态心跳异常（忽略）：{exc}",
+                          flush=True)
+                time.sleep(AUTH_RENEW_INTERVAL)
+
+        threading.Thread(target=_run, name="auth-heartbeat", daemon=True).start()
+
+    def _start_periodic_cleanup(self):
+        """后台线程每 PERIODIC_CLEANUP_INTERVAL 跑一次自动清理。
+
+        清理动作：
+        context_cleanup — 过期正文片段 + 图片缓存（已读 + 未收藏 + 超过 N 天）
+        备份过期淘汰由 backup.start_background() 独立定时循环负责（每 1h）
+
+        清理期间通过 status_queue 发 {"type": "cleanup_start"/"cleanup_done"}
+        让悬浮条「清理」图标亮旋转环。
+        """
+        if PERIODIC_CLEANUP_INTERVAL <= 0:
+            return
+
+        def _run():
+            print(f"[cleanup] 定期自动清理线程已启动，间隔 {PERIODIC_CLEANUP_INTERVAL}s",
+                  flush=True)
+            while True:
+                # 先做清理，再从上一轮结束时刻算 interval（上一轮结束后再等）
+                self._status({"type": "cleanup_start"})
+                try:
+                    result = {}
+                    try:
+                        from sub import context_cleanup
+                        result = context_cleanup.execute_cleanup(
+                            include_images=True,
+                            progress_callback=None,
+                        )
+                    except Exception as exc:
+                        print(f"[cleanup] context_cleanup 异常（忽略）：{exc}",
+                              flush=True)
+                        result = {}
+
+                    self._last_cleanup = time.time()
+                    html_deleted = result.get("deleted_candidate_html", 0)
+                    img_deleted = result.get("deleted_image_files", 0)
+                    moved_bytes = result.get("moved_bytes", 0)
+                    print(f"[cleanup] 定期清理完成：html={html_deleted} "
+                          f"images={img_deleted} moved={moved_bytes}B",
+                          flush=True)
+                    self._status({
+                        "type": "cleanup_done",
+                        "message": f"清理完成：{html_deleted} 页 / "
+                                   f"{img_deleted} 图 ({moved_bytes}B)",
+                    })
+                except Exception as exc:
+                    print(f"[cleanup] 定期清理总异常（忽略）：{exc}",
+                          flush=True)
+                    self._status({"type": "cleanup_done",
+                                  "message": "自动清理异常已跳过"})
+                time.sleep(PERIODIC_CLEANUP_INTERVAL)
+
+        threading.Thread(target=_run, name="periodic-cleanup", daemon=True).start()
 
     def _status(self, message):
         try:
@@ -127,7 +273,27 @@ class Crawl:
         if self.status_queue is None:
             return
         try:
-            self.status_queue.put_nowait(message)
+            # cleanup_start/done 是关键状态，必须送达 → 用 put(timeout=5)
+            # 其他消息（progress 等）丢了不影响大局，继续 put_nowait
+            kind = message.get("type") if isinstance(message, dict) else None
+            if kind in ("cleanup_start", "cleanup_done",
+                        "auth_expired", "start", "done", "error"):
+                try:
+                    self.status_queue.put(message, timeout=5)
+                except Exception:
+                    # 真满了就清一下队列再试一次关键消息
+                    try:
+                        while True:
+                            self.status_queue.get_nowait()
+                    except Exception:
+                        pass
+                    try:
+                        self.status_queue.put_nowait(message)
+                    except Exception:
+                        print(f"[status] 队列已满，关键消息丢弃：{kind}",
+                              flush=True)
+            else:
+                self.status_queue.put_nowait(message)
         except Exception:
             pass
 
@@ -258,11 +424,39 @@ class Crawl:
                     print("[sync] 收到新的手动同步指令，提前结束风控冷却并重试",
                           flush=True)
                     continue
-                print(f"[sync] 沿用上次风控冷却：剩余 {remaining/60:.1f} 分钟，"
-                      "期间不发请求", flush=True)
-                self._status({"type": "error",
-                              "message": f"风控冷却中，剩余 {remaining/60:.0f} 分钟"})
-                self._wait_with_heartbeat(remaining, "rate-backoff")
+                # 冷却期间不断轻量试探，风控一解除立刻恢复爬；
+                # 手动唤醒（wake_event）也能立刻打断。不再傻等整个冷却期。
+                probe_interval = int(os.getenv("WEREAD_RISK_PROBE", "60"))
+                probe_interval = max(60, min(probe_interval, 600))
+                deadline = time.monotonic() + remaining
+                print(f"[sync] 风控冷却 {remaining/60:.1f} 分钟，"
+                      f"每 {probe_interval//60} 分钟试探一次自动解除",
+                      flush=True)
+                while True:
+                    chunk = min(probe_interval, deadline - time.monotonic())
+                    if chunk <= 0:
+                        break
+                    # 支持手动唤醒（wake_event）提前结束冷却
+                    if self._wait_with_heartbeat(chunk, "risk-backoff"):
+                        print("[sync] 手动唤醒，提前结束风控冷却", flush=True)
+                        runtime_state.clear_backoff()
+                        self._risk_streak = 0
+                        self._last_cycle_risk = False
+                        continue
+                    # 到点试探一下风控是否已解除
+                    if self._probe_risk_clear():
+                        print("[sync] 试探请求通过，风控已解除 → 恢复爬取",
+                              flush=True)
+                        runtime_state.clear_backoff()
+                        self._risk_streak = 0
+                        self._last_cycle_risk = False
+                        break
+                    # 试探失败，继续等下一个 chunk
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        break
+                    print(f"[sync] 风控仍热着，剩余 {left/60:.1f} 分钟后再试探",
+                          flush=True)
                 continue
             if backoff:
                 runtime_state.clear_backoff()
@@ -273,7 +467,27 @@ class Crawl:
                 while _in_quiet_hours():
                     self._wait_with_heartbeat(300, "quiet-hours")
                 print("[sync] 休息结束，继续同步", flush=True)
-            result = self.sync_once()
+            try:
+                result = self.sync_once()
+            except AuthExpired:
+                # api._call 里已经尝试过 renew() 自动续期（wr_skey→wr_rt），
+                # 走到这里说明 wr_rt 也过期了，必须用户重新扫码
+                print("[auth] 登录态已彻底过期（wr_rt + wr_skey 都失效），"
+                      "需要重新扫码登录", flush=True)
+                self._status({"type": "auth_expired",
+                              "message": "登录态过期，请扫码重新登录"})
+                try:
+                    session = WeReadSession()
+                    session.login(timeout=300)
+                    print("[auth] 重新扫码登录成功", flush=True)
+                    self._last_auth_renew = time.time()
+                    continue  # 用新登录态立刻重试本轮同步
+                except Exception as exc:
+                    print(f"[auth] 扫码登录失败或取消（{exc}），"
+                          "本轮跳过，等下次用户点「立即同步」再试",
+                          flush=True)
+                    self.paused = True
+                    continue
             if result and result.get("new_articles") and not self.risk_hit:
                 self.repair_pending_links()
             if not self.risk_hit:
@@ -387,17 +601,43 @@ class Crawl:
             return
         self._last_rate_notify = now
         try:
-            subprocess.run(
-                ["osascript", "-e",
-                 f'display notification "微信读书持续限流，已自动退避 '
-                 f'{delay/60:.0f} 分钟；无需反复点击立即同步" '
-                 'with title "公众号爬虫"'],
-                check=False, timeout=10,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            from sub import notifications
+
+            notifications.notify(
+                title="公众号爬虫",
+                message=(
+                    f"微信读书持续限流，已自动退避 {delay/60:.0f} 分钟；"
+                    "无需反复点击立即同步"
+                ),
             )
             print("[sync] 已发送持续限流通知", flush=True)
         except Exception:
             pass
+
+    def _probe_risk_clear(self):
+        """冷却期间试探风控是否解除：访问书架页，成功返回 True。
+
+        用 WeReadSession 的 http（已加载同一份 cookie）发最小请求 /web/shelf，
+        200 且正文 > 100 字节就算通过；失败（风控码、超时、空壳响应）
+        都算「风控未解除」，让外层决定下一步。
+        """
+        try:
+            from weread_crawler.session import WeReadSession
+            # __init__ 已经自动 _load() session.json 并 _apply_cookies()
+            s = WeReadSession()
+            resp = s.http.get(
+                "https://weread.qq.com/web/shelf",
+                timeout=(5, 15),
+                allow_redirects=True,
+            )
+            if resp.status_code == 200 and len(resp.content) > 100:
+                return True
+            print(f"[sync] 试探请求 200 但内容太短 "
+                  f"({len(resp.content)}B)，判定风控未解除", flush=True)
+            return False
+        except Exception as exc:
+            print(f"[sync] 试探请求异常（判定风控未解除）：{exc}", flush=True)
+            return False
 
     def _rate_backoff_delay(self):
         base = max(300, int(os.getenv("RATE_LIMIT_BACKOFF", "900")))
@@ -607,12 +847,29 @@ class Crawl:
                 now = time.time()
                 if now - getattr(self, "_ax_settings_opened_at", 0) >= 1800:
                     self._ax_settings_opened_at = now
-                    subprocess.Popen([
-                        "open",
-                        "x-apple.systempreferences:com.apple.settings.privacy?Privacy_Accessibility",
-                    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    print("[sync] 已打开辅助功能设置：请勾选「微信公众号」，"
-                          "然后完全退出并重新打开 app", flush=True)
+                    # 主动确认 AX / 屏幕录制权限状态，精准打开对应设置页
+                    ax_ok, sc_ok = _check_tcc_permissions()
+                    if not ax_ok:
+                        subprocess.Popen([
+                            "open",
+                            "x-apple.systempreferences:com.apple.settings.privacy"
+                            "?Privacy_Accessibility",
+                        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        print("[sync] 辅助功能权限未授权，已打开设置页",
+                              flush=True)
+                    if not sc_ok:
+                        subprocess.Popen([
+                            "open",
+                            "x-apple.systempreferences:com.apple.settings.privacy"
+                            "?Privacy_ScreenCapture",
+                        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        print("[sync] 屏幕录制权限未授权，已打开设置页",
+                              flush=True)
+                    if not ax_ok or not sc_ok:
+                        self._notify_manual_once(
+                            f"TCC 权限缺失（AX={'OK' if ax_ok else '❌'}, "
+                            f"ScreenCapture={'OK' if sc_ok else '❌'}），"
+                            f"已打开对应设置页；勾选后 App 下次启动会自动检测恢复")
             self._sleep_with_heartbeat(delay, "rate-check-retry")
             self._finish_rate_recovery(account, delay, reason, detail)
         except Exception as exc:
@@ -629,11 +886,9 @@ class Crawl:
             return
         self._manual_notified_at = now
         try:
-            subprocess.run(
-                ["osascript", "-e",
-                 f'display notification "{text}" with title "公众号爬虫需要检查"'],
-                check=False, timeout=10,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            from sub import notifications
+
+            notifications.notify(title="公众号爬虫需要检查", message=text)
         except Exception:
             pass
 
@@ -656,9 +911,9 @@ class Crawl:
         from sub import runtime_state
 
         # 该错误在一个账号上连续出现时，_risk_streak 会快速累积；
-        # 30 分钟起步，逐次翻倍，最长 6 小时。成功爬到数据后清零。
-        exponent = min(max(0, self._risk_streak - 1), 4)
-        delay = min(21600, 1800 * (2 ** exponent))
+        # 30 分钟起步，逐次翻倍，最长 2 小时（封顶避免雪球滚到 6h 卡死）。
+        exponent = min(max(0, self._risk_streak - 1), 2)
+        delay = min(7200, 1800 * (2 ** exponent))
         delay = int(delay + random.uniform(0, 30))
         until = time.time() + delay
         runtime_state.save_backoff(until, code, self._risk_streak)
@@ -692,10 +947,15 @@ class Crawl:
             print("[sync] 检测到求解线程已结束但状态未复位，重新拉起",
                   flush=True)
             self._solving = False
-        if code in (-2014, -2041):
-            # 两种错误都可能在进入公众号后才弹出图片验证；实测 -2041
-            # 完成验证后文章接口立即恢复。先检测/导航/识图，只有确认
-            # 无弹窗或无法确认时才退避，不能直接跳过验证。
+        if code == -2041:
+            # 文章接口频率限制：-2041 是服务端流量保护，不是人机校验，
+            # 不会在客户端弹出任何验证窗。反复导航/识图只会继续撞限流，
+            # 直接进入持久化退避；期间零请求、冷却到 30/60/120 分钟递增。
+            self._start_unknown_risk_backoff(account, code)
+            return
+        if code == -2014:
+            # 人机校验：可能在进入公众号后才弹出图片滑块，
+            # 先检测/导航/识图，只有确认无弹窗或无法确认时才退避。
             self._start_rate_limit_recovery(account, code)
             return
         opened = _open_weread()
@@ -730,13 +990,11 @@ class Crawl:
                 if now_ts - getattr(self, "_hidden_notified_at", 0) > 600:
                     self._hidden_notified_at = now_ts
                     try:
-                        subprocess.run(
-                            ["osascript", "-e",
-                             'display notification "请唤醒屏幕并打开微信读书窗口'
-                             '完成验证码，之后自动续爬" with title "公众号爬虫触发风控"'],
-                            check=False, timeout=10,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
+                        from sub import notifications
+
+                        notifications.notify(
+                            title="公众号爬虫触发风控",
+                            message="请唤醒屏幕并打开微信读书窗口完成验证码，之后自动续爬",
                         )
                         print("[sync] 已发送系统通知：风控需人工验证",
                               flush=True)

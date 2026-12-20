@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS `article_info` (
     `cover`         TEXT,
     `digest`        TEXT,
     `read_status`   TINYINT         NOT NULL DEFAULT 0,
+    `read_source`   TINYINT         NOT NULL DEFAULT 0
+        COMMENT '0=未读/默认 1=用户手动 2=AI 自动 3=历史未知',
     `favorite`      TINYINT         NOT NULL DEFAULT 0,
     `content_html`  LONGTEXT,
     `content_text`  LONGTEXT,
@@ -32,6 +34,7 @@ CREATE TABLE IF NOT EXISTS `article_info` (
     UNIQUE KEY `uk_link` (`link`(512)),
     KEY `idx_account` (`account_name`),
     KEY `idx_create_time` (`create_time`),
+    KEY `idx_read_src` (`read_status`, `read_source`),
     KEY `idx_read_fav` (`read_status`, `favorite`)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
 
@@ -52,6 +55,85 @@ CREATE TABLE IF NOT EXISTS `weread_sync_state` (
     `id`               TINYINT NOT NULL,
     `round_started_at` BIGINT  NOT NULL DEFAULT 0,
     PRIMARY KEY (`id`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `app_meta` (
+    `meta_key`   VARCHAR(64) NOT NULL,
+    `meta_value` TEXT,
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`meta_key`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `label` (
+    `id`             BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `code`           VARCHAR(64) DEFAULT NULL,
+    `name`           VARCHAR(64) NOT NULL,
+    `color`          VARCHAR(16) NOT NULL DEFAULT '#1E9FFF',
+    `description`    VARCHAR(512) NOT NULL DEFAULT '',
+    `title_keywords` TEXT,
+    `body_keywords`  TEXT,
+    `regex_patterns` TEXT,
+    `auto_read`      TINYINT NOT NULL DEFAULT 0,
+    `is_system`      TINYINT NOT NULL DEFAULT 0,
+    `sort_order`     INT NOT NULL DEFAULT 100,
+    `created_at`     DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at`     DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_label_code` (`code`),
+    UNIQUE KEY `uk_label_name` (`name`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `article_label` (
+    `id`          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `article_id`  BIGINT UNSIGNED NOT NULL,
+    `label_id`    BIGINT UNSIGNED NOT NULL,
+    `source`      ENUM('auto','manual','llm','rule_fallback') NOT NULL DEFAULT 'auto',
+    `confidence`  DECIMAL(4,3) NOT NULL DEFAULT 0.500,
+    `reason`      VARCHAR(1024) NOT NULL DEFAULT '',
+    `batch_id`    VARCHAR(40) NOT NULL DEFAULT '',
+    `created_at`  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_article_label` (`article_id`, `label_id`),
+    KEY `idx_article_label_label` (`label_id`, `article_id`),
+    KEY `idx_article_label_batch` (`batch_id`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `article_label_override` (
+    `article_id` BIGINT UNSIGNED NOT NULL,
+    `label_id`   BIGINT UNSIGNED NOT NULL,
+    `action`     ENUM('added','removed') NOT NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`article_id`, `label_id`),
+    KEY `idx_override_label` (`label_id`, `article_id`)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `article_label_decision` (
+    `id`               BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `article_id`       BIGINT UNSIGNED NOT NULL,
+    `provider`         VARCHAR(32) NOT NULL DEFAULT '',
+    `model`            VARCHAR(128) NOT NULL DEFAULT '',
+    `prompt_version`   VARCHAR(32) NOT NULL DEFAULT '',
+    `status`           VARCHAR(32) NOT NULL DEFAULT 'pending_llm',
+    `rule_codes`       TEXT,
+    `llm_codes`        TEXT,
+    `final_codes`      TEXT,
+    `llm_auto_read`    TINYINT NOT NULL DEFAULT 0,
+    `final_auto_read`  TINYINT NOT NULL DEFAULT 0,
+    `confidence`       DECIMAL(4,3) NOT NULL DEFAULT 0.000,
+    `topic`            VARCHAR(512) NOT NULL DEFAULT '',
+    `reason`           VARCHAR(1024) NOT NULL DEFAULT '',
+    `error`            VARCHAR(512) NOT NULL DEFAULT '',
+    `tokens_json`      TEXT,
+    `latency_ms`       INT NOT NULL DEFAULT 0,
+    `batch_id`         VARCHAR(40) NOT NULL DEFAULT '',
+    `created_at`       DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at`       DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_decision_article` (`article_id`),
+    KEY `idx_decision_status` (`status`),
+    KEY `idx_decision_batch` (`batch_id`),
+    KEY `idx_decision_model` (`model`, `prompt_version`)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
 """
 

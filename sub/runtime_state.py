@@ -17,6 +17,7 @@ MAIN_HEARTBEAT_PATH = RUN_DIR / "main_heartbeat.json"
 INTENT_PATH = RUN_DIR / "sync_intent.json"
 QUIT_PATH = RUN_DIR / "clean_quit"
 LOCK_PATH = RUN_DIR / "supervisor.lock"
+AI_WATERMARK_PATH = RUN_DIR / "ai_candidate_watermark.json"
 
 
 def _write_json(path, payload):
@@ -124,6 +125,39 @@ def manual_required_since():
 def clear_manual_required():
     try:
         (RUN_DIR / "manual_verification.json").unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
+
+def save_ai_watermark(last_id, scanned=0, source="ai_candidate_job", scan_mode="full"):
+    """完整扫完一轮未读后，记录 keyset 游标水位，供「仅新增」任务使用。
+
+    只允许在任务自然扫完（未触发篇数上限）后调用；被停止/异常/试点上限
+    截断的任务不能推进水位，否则会永久跳过尚未评估的旧未读。
+    """
+    previous = read_ai_watermark()
+    payload = {
+        "last_id": int(last_id or 0),
+        "scanned": int(scanned or 0),
+        "source": source,
+        "scan_mode": scan_mode,
+        "updated_at": time.time(),
+        "finished_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "previous_last_id": int(previous.get("last_id") or 0),
+    }
+    _write_json(AI_WATERMARK_PATH, payload)
+    return payload
+
+
+def read_ai_watermark():
+    return _read_json(AI_WATERMARK_PATH)
+
+
+def clear_ai_watermark():
+    try:
+        AI_WATERMARK_PATH.unlink()
     except FileNotFoundError:
         pass
     except OSError:

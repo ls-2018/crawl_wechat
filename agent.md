@@ -30,3 +30,102 @@
 - **手动模式**：`WEREAD_VISION_PROVIDER=manual` 停用验证码和视觉导航的全部模型请求；旧 `WEREAD_MANUAL_CAPTCHA=1` 仅让验证码转人工（等待 600s），不影响 AX 不可用时的视觉导航。
 - **深夜安静时段**（默认 1~7 点）暂停爬取。
 - **日志**：`~/.wechat_crawler/logs/app.log`，所有行带 [HH:MM:SS] 前缀。
+- **登录态三层防护**（auth-heartbeat + api._call + 主循环 catch）：
+  - 层 1：`weread_crawler/api.py` `_call()` AuthExpired → `session.renew()` 自动重试 1 次（wr_rt 还有效时 wr_skey 自动续）；
+  - 层 2：`sub/crawl.py` 主循环 catch AuthExpired → 弹 QR 窗口扫码 → 成功 continue 重试；
+  - 层 3：auth-heartbeat daemon 线程每 `WEREAD_AUTH_RENEW_INTERVAL`（默认 1800s）调 `session.ensure(interactive=False)` 静默续期。
+- **定期自动清理**：`sub/crawl.py` periodic-cleanup daemon 线程每 `WEREAD_PERIODIC_CLEANUP_INTERVAL`（默认 600s）跑 context_cleanup，触发 cleanup_start/done 通知 floating 的图标亮旋转环。间隔语义 = 上一轮**结束后**再等。
+- **关键消息保证投递**：`status_queue`（maxsize=100）爬虫 progress 积压时 `put_nowait` 会丢 cleanup_start/done 等关键消息 → 关键消息用 `put(timeout=5)` 重试，非关键（progress/article）才 `put_nowait`。
+- **风控指数退避**（sub/crawl.py `_start_unknown_risk_backoff`）：起点 1800s，exponent 封顶 2（不是 4），总 delay 封顶 7200s（不是 21600s）。冷却完**自动试探**（`_probe_risk_clear` 每 `WEREAD_RISK_PROBE` 秒一次，默认 60s，范围 60~600s），成功立刻恢复爬；手动 wake_event 也能立刻打断。**冷却不再傻等**，每 1min 发轻量 GET `/web/shelf` 试探风控是否解除。
+- **WeReadSession API**：构造函数 `__init__` 已自动 `_load()` session.json 并 `_apply_cookies()` → 实例化后直接用 `.http.get()`，不要额外调 `load()`。`WeReadSession.http` 是 `impersonate_requests.Session(impersonate="chrome")`，模拟 Chrome 指纹。类名是 **`WeReadSession` / `WeReadClient`**，不是 `WeReadAPI`。
+
+## 关键 Bug 清单（改出来的坑）
+
+### 风控雪球滚大（sub/crawl.py）
+- **现象**：-2041 触发后冷却 30min，冷却完立刻全量爬 → 又 hit → streak++ → 60min → 120min → 240min（4h）→ 用户以为爬虫挂了手动重启。
+- **根因**：`exponent = min(streak-1, 4)` 封顶 4 → delay 1800×16=4h；冷却期间零请求；冷却完直接 sync_once 不试探。
+- **修了 4 版**才过：
+  1. exponent 封顶 2 → 总 delay 封顶 2h（`min(7200, ...)`）；
+  2. 冷却完先 `_probe_risk_clear()`；
+  3. 改成**冷却期间每 probe_interval 秒试探**（不是冷却完才试探），支持 wake_event 手动唤醒立刻打断；
+  4. `_probe_risk_clear()` API 改了 3 次：`WeReadAPI`（不存在）→ `WeReadSession().load()`（load 不存在）→ `WeReadSession()`（__init__ 自动 _load）。
+
+### LLM label 误判（sub/llm_labeler.py）
+- **现象**：`c++29新功能—#embed的升级` 被标成 `golang_net`，但 reason 明确写了"讨论 C++29 新功能"。
+- **根因**：Prompt 把 `golang_net` 列成了**新 code 示例**（实际 catalog 已有），LLM 被引导；`#embed` 确实是 Go `//go:embed` 的标志性特性，LLM 忽略了标题里的 `c++29`。
+- **修复**：新 code 示例换成不存在的（cloud_native/ai_agent/edge_computing/observability/supply_chain_security）；加第 11 条规则：多语言技术名词反例（`#embed`/coroutines/modules 是 C++/Go 共有的，以标题语言版本 C++29 为准）；加规则：已有 code 必须精确匹配（不能再造 cpp/go 等同义 code）。
+
+### AI 任务罗小黑不动（sub/floating.py）
+- **现象**：AI 分片候选标记在跑（30/100），悬浮条罗小黑定格不动。
+- **根因**：`pet_active` 只在爬虫发 `article/start/progress` 消息时设 True；AI 任务走 HTTP poll `/labels/ai-candidate-job` 不走 status_queue → 没人设 pet_active。
+- **修复**：floating `_poll_status` AI poll running 时也设 `self.pet_active = True`，结束/失败/中断 reset False。
+
+### queue.Full 丢 cleanup_done（sub/crawl.py status_queue）
+- **现象**：清理过程中图标一直亮着不熄灭（旋转环永远）。
+- **根因**：`multiprocessing.Queue(maxsize=100)` 爬虫 progress 积压填满后，`put_nowait(cleanup_done)` 直接抛 Full 被丢了 → `_cleanup_busy` 永远 True。
+- **修复**：关键消息（cleanup_start/done、auth_expired、start/done/error）用 `put(timeout=5)`，非关键（progress/article）才 `put_nowait`。
+
+### AI 任务 stop 端点 deepcopy 炸（sub/server.py）
+- **现象**：AI 任务 stop 后 deepcopy 崩溃。
+- **根因**：`cancel_event` 是 `threading.Event`，有 `_thread.lock` 不能 deepcopy。
+- **修复**：cancel_event 移出 dict 到模块级变量，`_ai_candidate_job` dict 里只存状态不存锁对象。
+
+### PyInstaller bootloader /install 崩溃（build_app.sh）
+- **现象**：App 安装后启动报 `ModuleNotFoundError: No module named 'encodings'`。
+- **根因**：PyInstaller bootloader 在 launchd 下 fallback 到硬编码 `/install` 路径。
+- **修复**：sitecustomize 里 `_fix_prefix()` 动态修正 `sys.prefix`；supervisor plist 用此 wrapper 启动。
+
+### LinkFetcher 被 SAVE_CONTEXT 短路（sub/crawler.py）
+- **现象**：LINK_WORKERS=10 但不生效，LinkFetcher 实际 0 线程。
+- **根因**：`L772` 条件 `not (with_content or SAVE_CONTEXT)` 跳过 LinkFetcher。
+- **修复**：解耦两个 Fetcher，LinkFetcher 轻量先跑，ContentFetcher 重量级后跑。
+
+### 翻页 page 全局覆盖（sub/templates/index.html）
+- **现象**：翻页点 2 页 UI 变但数据不变。
+- **根因**：wheres 全局变量有硬编码 `page: 1`，layui reload 被覆盖。
+- **修复**：wheres 删掉 page 字段 + 加 `request: {pageName, limitName}`。
+
+## 常用 API 速查
+
+| 类/方法 | 位置 | 注意 |
+|---|---|---|
+| `WeReadSession()` | `weread_crawler/session.py` | __init__ 自动 `_load()` + `_apply_cookies()`，不要额外调 load() |
+| `s.http` | session.py | impersonate_requests.Session，模拟 Chrome 指纹 |
+| `s.ensure(interactive=False)` | session.py L391 | verify + renew，续期登录态用这个 |
+| `s.renew()` | session.py L244 | 访问 `/web/shelf` 触发 Set-Cookie 下发新 wr_skey |
+| `session.json` 路径 | `~/.config/weread-crawler/session.json` | 存 vid + cookies |
+| `Crawl._probe_risk_clear()` | sub/crawl.py L617 | 用 WeReadSession().http GET `/web/shelf` 试探风控 |
+| `Crawl._start_unknown_risk_backoff()` | sub/crawl.py L662 | 风控冷却指数退避，封顶 7200s，exponent 封顶 2 |
+| `Crawl.run()` 冷却循环 | sub/crawl.py L427-460 | 每 probe_interval 秒试探 + wake_event 手动打断 |
+| `status_queue` | sub/crawl.py | multiprocessing.Queue(maxsize=100)，关键消息 put(timeout=5) |
+| `AI job cancel_event` | sub/server.py | 模块级变量，不要 deepcopy |
+
+## 环境变量
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `WEREAD_AUTH_RENEW_INTERVAL` | 1800 | 登录态心跳续期秒数；0=关闭 |
+| `WEREAD_PERIODIC_CLEANUP_INTERVAL` | 600 | 自动清理间隔秒数（上一轮结束后等）；0=关闭 |
+| `WEREAD_RISK_PROBE` | 60 | 风控冷却期间试探间隔秒数（60~600） |
+| `WEREAD_VISION_PROVIDER` | deepseek | deepseek / ollama / manual |
+| `RATE_LIMIT_BACKOFF` | 900 | -2014 限流退避基础秒数 |
+| `LINK_WORKERS` | 10 | LinkFetcher 线程数 |
+| `CONTENT_WORKERS` | 2 | ContentFetcher 线程数 |
+| `QUIET_START` / `QUIET_END` | 1 / 7 | 深夜安静时段 |
+
+## 数据库
+
+- **MySQL**（默认）：host=127.0.0.1, port=37189, user=root, pwd=wechat123, db=wechat_query
+- 表：app_meta / article_info / article_label / article_label_decision / article_label_override / label / mp_blacklist / weread_accounts / weread_sync_state
+- label 表：id=1 技术无关, 2 Java, 3 C++, 4 Ruby, 5 PostgreSQL, 13 算法原理, 19 golang_net, 20 linux, 21 opensource_event, 22 python, 25 k8s, 31 golang
+- article_label.source: auto / manual / llm / rule_fallback
+- label 表 `auto_read=1` 的标签命中时才自动已读；默认新标签 auto_read=0
+
+## 关键路径
+
+- `build_app.sh` → `.appbuild/app/微信公众号.app` → codesign → rsync 到 /Applications
+- App 启动后自动启动 daemon 线程：auth-heartbeat / periodic-cleanup / db-watchdog
+- 爬虫自动续爬：启动时读 `runtime_state.backoff` + `runtime_state.sync_intent_updated_at()` 判断是否需续爬
+- supervisor plist：`~/Library/LaunchAgents/com.local.wechat-mp-crawler.supervisor.plist`
+- AI label job 启动：POST `/labels/ai-candidate-job` body `{"label_all_unlabeled":true, "include_read":true, "batch_size":100}`
+- 健康检查：GET http://127.0.0.1:13001/health

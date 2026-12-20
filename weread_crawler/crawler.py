@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from . import config
@@ -127,6 +127,105 @@ class _LinkFetcher:
         return results
 
 
+class _ContentFetcher:
+    """并发获取文章详情；全局限速，遇到风控立即停止整批。"""
+
+    def __init__(self, workers=2, min_interval=1.0):
+        self.workers = max(1, int(workers))
+        self.min_interval = max(0.0, float(min_interval or 0))
+        self._local = threading.local()
+        self._rate_lock = threading.Lock()
+        self._next_request_at = 0.0
+        self._risk = None
+
+    def _throttle(self):
+        if self.min_interval <= 0:
+            return
+        with self._rate_lock:
+            now = time.monotonic()
+            wait = max(0.0, self._next_request_at - now)
+            self._next_request_at = max(now, self._next_request_at) + self.min_interval
+        if wait > 0:
+            time.sleep(wait)
+
+    def _record_risk(self, exc):
+        code = getattr(exc, "code", None)
+        if code in (-2014, -2041):
+            with self._rate_lock:
+                if self._risk is None:
+                    self._risk = exc
+            return True
+        return False
+
+    def _client(self):
+        client = getattr(self._local, "client", None)
+        if client is None:
+            session = WeReadSession()
+            session.ensure(interactive=False)
+            client = WeReadClient(session)
+            self._local.client = client
+        return client
+
+    def _enrich(self, item, title, pos, with_content, save_context, saver):
+        if self._risk is not None:
+            raise self._risk
+        review_id = item.get("review_id")
+        self._throttle()
+        if self._risk is not None:
+            raise self._risk
+        try:
+            content_html, link = self._client().article_content_with_link(review_id)
+        except RiskControl as exc:
+            self._record_risk(exc)
+            raise
+        except Exception as exc:
+            _log(f"{pos}  正文抓取失败 {review_id}: {exc}")
+            return
+        if with_content and content_html:
+            item["content_html"] = content_html
+        # ↓ ContentFetcher 顺带拿的 link 只在 item 还没 url 时才填
+        # （LinkFetcher 是轻量并发，可能先跑完并已填好）
+        if link and not item.get("url"):
+            item["url"] = link
+        if save_context and config.SAVE_CONTEXT and content_html and callable(saver):
+            try:
+                saver(title, item, content_html)
+            except Exception as exc:
+                _log(f"{pos}  文章详情落盘失败 {review_id}: {exc}")
+
+    def fetch_many(self, items, title, pos="", with_content=False, saver=None):
+        items = list(items or [])
+        if not items:
+            return items
+        save_context = bool(config.SAVE_CONTEXT)
+        if self.workers <= 1:
+            for item in items:
+                self._enrich(
+                    item, title, pos, with_content, save_context, saver)
+            return items
+
+        with ThreadPoolExecutor(max_workers=self.workers) as pool:
+            futures = {}
+            for item in items:
+                if self._risk is not None:
+                    break
+                future = pool.submit(
+                    self._enrich, item, title, pos,
+                    with_content, save_context, saver,
+                )
+                futures[future] = item
+            for future in as_completed(futures):
+                try:
+                    future.result()
+                except RiskControl:
+                    for pending in futures:
+                        pending.cancel()
+                    raise
+        if self._risk is not None:
+            raise self._risk
+        return items
+
+
 class Crawler:
     def __init__(self, session, store=None, page_interval=None, content_interval=None,
                  account_interval=None):
@@ -150,9 +249,21 @@ class Crawler:
         self.link_workers = int(os.getenv("WEREAD_LINK_WORKERS", "2"))
         self.link_min_interval = float(
             os.getenv("WEREAD_LINK_MIN_INTERVAL", "1.5") or "1.5")
+        # 文章详情并发只作用于同一页新文章；默认 3 线程，并保留全局限速。
+        self.content_workers = max(
+            1, int(os.getenv("WEREAD_CONTENT_WORKERS", "2") or "2"))
+        raw_content_min_interval = os.getenv("WEREAD_CONTENT_MIN_INTERVAL")
+        if raw_content_min_interval is None or not str(raw_content_min_interval).strip():
+            # 旧配置只有每篇正文间隔：并发时把它平滑成全局请求起跑间隔，
+            # 同时设置 1.2s 下限，避免多线程把请求打成瞬时突发。
+            self.content_min_interval = max(
+                1.2, min(3.0, self.content_interval / self.content_workers))
+        else:
+            self.content_min_interval = max(0.0, float(raw_content_min_interval or 0))
         # 当前正在爬的公众号名，触发风控时供自动导航搜索定位
         self.current_account = None
         self._link_fetcher = None
+        self._content_fetcher = None
         self._on_article = None
         # 长历史采集的真实进度心跳；sub app 注入，CLI 为空操作。
         self.on_activity = None
@@ -219,7 +330,18 @@ class Crawler:
                         "User-Agent": config.USER_AGENT})
                     data = urllib.request.urlopen(req, timeout=20).read()
                     if data:
-                        dst.write_bytes(data)
+                        # 多线程可能同时命中同一图片哈希：先写线程唯一临时文件，
+                        # 再原子替换，避免另一个线程读到写了一半的图片。
+                        tmp = dst.with_name(
+                            f".{dst.name}.{threading.get_ident()}.tmp")
+                        try:
+                            tmp.write_bytes(data)
+                            os.replace(tmp, dst)
+                        finally:
+                            try:
+                                tmp.unlink()
+                            except OSError:
+                                pass
                 if dst.exists():
                     return m.group(1) + rel + m.group(3)
             except Exception:
@@ -251,11 +373,19 @@ class Crawler:
             # 微信正文图片是懒加载 data-src，本地打开需转成 src 才能显示
             body_html = re.sub(r"\bdata-src=", "src=", content_html)
             body_html = cls._localize_images(d, body_html)
-            fn.write_text(cls._CONTEXT_TMPL.format(
+            html_text = cls._CONTEXT_TMPL.format(
                 title=esc(item.get("title") or "(未取到标题)"),
                 account=esc(account_title), date=date,
-                link_html=link_html, body=body_html),
-                encoding="utf-8")
+                link_html=link_html, body=body_html)
+            tmp_fn = fn.with_name(f".{fn.name}.{threading.get_ident()}.tmp")
+            try:
+                tmp_fn.write_text(html_text, encoding="utf-8")
+                os.replace(tmp_fn, fn)
+            finally:
+                try:
+                    tmp_fn.unlink()
+                except OSError:
+                    pass
         except Exception as exc:
             _log(f"    文章详情落盘失败 {item.get('review_id')}: {exc}")
 
@@ -361,6 +491,12 @@ class Crawler:
 
         _log(f"开始同步 {len(selected)} 个公众号"
              f"（{'全量' if full else '增量'}，正文：{'开' if with_content else '关'}）")
+        if with_content or config.SAVE_CONTEXT:
+            if self.content_workers > 1:
+                _log(f"文章详情并发：{self.content_workers} 线程，"
+                     f"全局请求间隔≥{self.content_min_interval:.1f}s")
+            else:
+                _log(f"文章详情串行：每篇缓冲≥{self.content_interval:.1f}s")
 
         def report(index, added, title=""):
             if on_progress is None:
@@ -474,6 +610,40 @@ class Crawler:
             raise AuthExpired("独立登录进程超时")
         self.session.reload()
         self.session.ensure(interactive=False)
+
+    def _enrich_contents(self, new_items, title, pos, with_content):
+        """抓取本页新文章详情；并发时限速并在风控时整体中止。"""
+        if not new_items or not (with_content or config.SAVE_CONTEXT):
+            return
+        if self.content_workers <= 1:
+            for item in new_items:
+                try:
+                    content_html, link = self.client.article_content_with_link(
+                        item["review_id"]
+                    )
+                    if with_content:
+                        item["content_html"] = content_html
+                    if link:
+                        item["url"] = link
+                    if config.SAVE_CONTEXT and content_html:
+                        self._save_context(title, item, content_html)
+                except RiskControl:
+                    raise
+                except Exception as exc:
+                    _log(f"{pos}  正文抓取失败 {item['review_id']}: {exc}")
+                self._sleep(self.content_interval, "正文缓冲")
+            return
+
+        if self._content_fetcher is None:
+            self._content_fetcher = _ContentFetcher(
+                self.content_workers, self.content_min_interval)
+        self._content_fetcher.fetch_many(
+            new_items,
+            title,
+            pos=pos,
+            with_content=with_content,
+            saver=self._save_context,
+        )
 
     def _crawl_account(self, account, max_pages, with_content, full, budget=None,
                        position="", progress=None):
@@ -597,34 +767,22 @@ class Crawler:
                                              self._art_added + len(new_items))
                         except Exception:
                             pass
-                    if with_content or config.SAVE_CONTEXT:
-                        try:
-                            content_html, link = self.client.article_content_with_link(
-                                item["review_id"]
-                            )
-                            if with_content:
-                                item["content_html"] = content_html
-                            if link:
-                                item["url"] = link
-                            if config.SAVE_CONTEXT and content_html:
-                                self._save_context(title, item, content_html)
-                        except RiskControl:
-                            raise
-                        except Exception as exc:
-                            _log(f"{pos}  正文抓取失败 {item['review_id']}: {exc}")
-                        self._sleep(self.content_interval, "正文缓冲")
                     new_items.append(item)
-                # 入库前并发预取真实链接（正文页 og:url），标题与链接合一行打印
-                if new_items and self.link_workers > 0 and not (with_content or config.SAVE_CONTEXT):
+                # 整页新文章先完成去重收集，再抓详情/链接；DB 写入仍在主线程。
+                # ── LinkFetcher 和 ContentFetcher 真并发：独立跑，互不排斥 ──
+                # LinkFetcher 轻（只读 og:url 头部，~128KB）→ 先跑，10+ 线程快速填 url
+                # ContentFetcher 重（整篇正文，几 KB~MB）→ 后跑，2-3 线程稳妥拿 content
+                # ContentFetcher 里 if link and not item.get("url") 守卫确保 LinkFetcher 先到先用
+                if new_items and self.link_workers > 0:
                     if self._link_fetcher is None:
                         self._link_fetcher = _LinkFetcher(
                             self.link_workers, self.link_min_interval)
                     links = self._link_fetcher.fetch_many(
-                        [i["review_id"] for i in new_items]
-                    )
+                        [i["review_id"] for i in new_items])
                     for item, link in zip(new_items, links):
                         if link:
                             item["url"] = link
+                self._enrich_contents(new_items, title, pos, with_content)
                 # 按 link 再去重：同一文章可能以不同 review_id 跨页重复出现，
                 # 只按 aid 过滤会让已入库条目再次打印，编号回绕不递增
                 # （uk_link 唯一键会静默丢弃，实际入库数 < 打印数）。

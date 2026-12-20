@@ -402,7 +402,13 @@ if __name__ == "__main__":
 
     # 隐私权限自检（打包成 .app 后需单独授权，用于风控自动处理）：
     # 辅助功能（AX 点击）+ 屏幕录制（验证码截图识别）
-    # 授权提醒只弹一次（状态落盘），避免 ad-hoc 重新打包后每次启动都弹窗
+    # TCC 权限检测：签名变化 / TCC 重置后强制重新引导
+    #
+    # 旧版只看 tcc_state 里 "是否提醒过"（key 存在即跳过）——一旦写过
+    # ax_prompted: ts，无论签名重打包多少次、TCC 被重置多少次，都不再弹窗。
+    # 新版把"当前权限是否 OK"也存进快照（recorded.ok），每次启动对比：
+    #   current_ok != recorded.ok  → 状态变了 → 重引导
+    #   以及 recorded.ok=True 但 current_ok=False → 权限被重置（最常见场景）
     try:
         import json
         from pathlib import Path
@@ -421,59 +427,72 @@ if __name__ == "__main__":
         except Exception:
             tcc_state = {}
 
-        def _notify_open(message: str, pane: str, legacy_pane: str, key: str,
-                         open_pane: bool = True):
-            """首次缺权限时弹通知（可选打开设置页）；之后只记日志。"""
-            if tcc_state.get(key):
-                return
-            subprocess.run(
-                ["osascript", "-e",
-                 f'display notification "{message}" with title "微信公众号"'],
-                check=False,
-            )
-            if open_pane:
-                opened = subprocess.run(["open", pane], capture_output=True)
-                if opened.returncode != 0:
-                    subprocess.run(["open", legacy_pane], capture_output=True)
-            tcc_state[key] = time.time()
+        def _record_ok(key: str, ok: bool) -> bool:
+            """返回 True 表示当前状态与记录不同（需要重引导）。"""
+            prev = tcc_state.get(key) or {}
+            prev_ok = prev.get("ok")
+            changed = prev_ok is not None and bool(prev_ok) != bool(ok)
+            # 存新快照（首次检测也记一份）
+            tcc_state[key] = {"ok": bool(ok), "checked_at": time.time()}
             try:
                 state_path.write_text(json.dumps(tcc_state))
             except OSError:
                 pass
+            return changed  # True=状态变了；False=首次检测或状态一致
 
-        if not AXIsProcessTrusted():
-            print("[main] 缺少辅助功能权限：请在 系统设置 → 隐私与安全性 → "
-                  "辅助功能 中勾选本应用", flush=True)
+        def _notify(message: str, pane: str, legacy_pane: str,
+                     always_open: bool = False) -> None:
             try:
-                # 主动触发系统授权请求；仅打开设置页不会生成新的允许记录。
+                from sub import notifications
+                notifications.notify(title="微信公众号", message=message)
+            except Exception:
+                pass
+            subprocess.run(["open", pane], capture_output=True)
+            # 万一新 URL 格式不生效，再试一次旧格式
+            subprocess.run(["open", legacy_pane], capture_output=True)
+
+        def _try_ax_prompt() -> None:
+            """主动触发 AX 授权弹窗（首次或签名变了才会弹系统框）。"""
+            try:
                 AXIsProcessTrustedWithOptions({
                     "AXTrustedCheckOptionPrompt": True,
                 })
             except Exception as exc:
-                print(f"[main] 辅助功能授权弹窗不可用：{exc}", flush=True)
-            _notify_open(
-                "请在 系统设置→隐私与安全性→辅助功能 中勾选本应用",
+                print(f"[main] AX 授权弹窗不可用：{exc}", flush=True)
+
+        # ─── 辅助功能 ────────────────────────────────────────────────
+        ax_ok = bool(AXIsProcessTrusted())
+        ax_changed = _record_ok("accessibility", ax_ok)
+        if not ax_ok:
+            print("[main] ⚠ 缺少辅助功能权限：AX 导航/识图不可用"
+                  "（签名变更或 TCC 重置后会再次提醒）", flush=True)
+            _try_ax_prompt()
+            _notify(
+                "缺少辅助功能权限，请在 系统设置→隐私与安全性→辅助功能 中勾选本应用",
                 "x-apple.systempreferences:com.apple.settings.privacy"
                 "?Privacy_Accessibility",
                 "x-apple.systempreferences:com.apple.preference.security"
                 "?Privacy_Accessibility",
-                "ax_prompted",
             )
-        if not CGPreflightScreenCaptureAccess():
-            # 不调用 CGRequestScreenCaptureAccess：签名变化后它可能反复弹
-            # 系统授权框。截图模块还会做 60 秒冷却并直接跳过。
-            print("[main] 缺少屏幕录制权限：验证码截图识别将跳过；"
-                  "如需使用，请在 系统设置 → 隐私与安全性 → 屏幕录制 "
-                  "中勾选本应用后重启（不会反复弹窗）", flush=True)
-            _notify_open(
-                "屏幕录制未授权：已跳过截图识别；需要时可在系统设置中手动授权",
+        elif ax_changed:
+            print("[main] ✅ 辅助功能权限已恢复（与上次快照状态不同）", flush=True)
+
+        # ─── 屏幕录制 ────────────────────────────────────────────────
+        sc_ok = bool(CGPreflightScreenCaptureAccess())
+        sc_changed = _record_ok("screen_capture", sc_ok)
+        if not sc_ok:
+            print("[main] ⚠ 缺少屏幕录制权限：验证码截图识别将跳过"
+                  "（签名变更或 TCC 重置后会再次提醒）", flush=True)
+            # 不调 CGRequestScreenCaptureAccess：签名变了后可能反复弹系统框
+            _notify(
+                "屏幕录制未授权：验证码截图识别已跳过；需要时请在系统设置中手动授权",
                 "x-apple.systempreferences:com.apple.settings.privacy"
                 "?Privacy_ScreenCapture",
                 "x-apple.systempreferences:com.apple.preference.security"
                 "?Privacy_ScreenCapture",
-                "sc_prompted",
-                open_pane=False,
             )
+        elif sc_changed:
+            print("[main] ✅ 屏幕录制权限已恢复（与上次快照状态不同）", flush=True)
     except ImportError:
         pass
 

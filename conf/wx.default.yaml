@@ -32,8 +32,13 @@ WEREAD_WITH_CONTENT: 0
 WEREAD_SAVE_CONTEXT: 1
 WEREAD_CONTEXT_DIR: ~/.wechat_crawler/context
 
-# 正文缓冲基础间隔（秒）：每篇详情之间的等待，默认 3.5；调小提速，过小易触发 -2014 风控
+# 正文缓冲基础间隔（秒）：单线程模式下每篇详情之间的等待，默认 3.5；调小提速，过小易触发 -2014 风控
 WEREAD_CONTENT_INTERVAL: 0
+
+# 文章详情并发：仅对同一页新文章生效；1=旧串行模式，2 较稳妥，3 易触发 -2041 限流
+WEREAD_CONTENT_WORKERS: 2
+# 并发模式下所有详情线程共享的最小请求起跑间隔（秒）；留空则按正文间隔/线程数自动推导（下限 1.2）
+WEREAD_CONTENT_MIN_INTERVAL: 1.5
 
 # 单次新增上限（篇），0 为不限
 WEREAD_MAX_NEW: 0
@@ -62,7 +67,7 @@ WEREAD_VISION_MODEL: deepseek-flash
 
 # Ollama 独立配置，不会继承上面的 DeepSeek 地址和模型名。
 WEREAD_OLLAMA_BASE_URL: http://127.0.0.1:11434/v1
-WEREAD_OLLAMA_MODEL: qwen3-vl:4b
+WEREAD_OLLAMA_MODEL: qwen3:4b
 WEREAD_OLLAMA_TIMEOUT: 180
 WEREAD_OLLAMA_API_KEY: 
 # 默认关闭 Qwen3 思考输出；1=开启，default=不发送 think 参数（兼容旧版）。
@@ -92,6 +97,6 @@ WEREAD_MP_AUTO_GROUP: 1
 WEREAD_MP_GROUP_CHUNK: 20
 
 # 数据库备份目录与周期（打包部署时数据落在 ~/.wechat_crawler）
-WEREAD_BACKUP_DIR: ~/.wechat_crawler/data
+WEREAD_BACKUP_DIR: /Volumes/Tf/wechat-context
 WEREAD_BACKUP_INTERVAL: 3600
 WEREAD_BACKUP_MAX_KEEP: 10

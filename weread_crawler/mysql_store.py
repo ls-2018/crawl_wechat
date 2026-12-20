@@ -51,6 +51,53 @@ class MySqlStore:
                 if statement:
                     cursor.execute(statement)
 
+    def _classify_new_articles(self, cursor, items, existing_aids=None, existing_links=None):
+        """入库后自动打标；标签失败不能影响采集主流程。"""
+        try:
+            from sub.labels import (
+                ensure_schema,
+                mark_decisions_pending,
+                reclassify_article_ids,
+            )
+
+            existing_aids = set(existing_aids or set())
+            existing_links = set(existing_links or set())
+            aids = [item.get("review_id") for item in items if item.get("review_id")]
+            links = [item.get("url") for item in items if item.get("url")]
+            if not aids and not links:
+                return
+
+            where = []
+            params = []
+            if aids:
+                where.append("aid IN ({})".format(",".join(["%s"] * len(aids))))
+                params.extend(aids)
+            if links:
+                where.append("link IN ({})".format(",".join(["%s"] * len(links))))
+                params.extend(links)
+
+            cursor.execute(
+                f"SELECT id, aid, link FROM article_info WHERE {' OR '.join(where)}",
+                params,
+            )
+            new_ids = []
+            for row in cursor.fetchall():
+                aid = row.get("aid")
+                link = row.get("link")
+                if (aid and aid in existing_aids) or (link and link in existing_links):
+                    continue
+                new_ids.append(int(row["id"]))
+            if not new_ids:
+                return
+
+            ensure_schema()
+            reclassify_article_ids(cursor, new_ids, batch_id="crawl_auto")
+            # 规则标签立即生效；本地大模型终审由独立 worker/CLI 异步补齐，
+            # 不能让慢模型阻塞文章采集和入库事务。
+            mark_decisions_pending(cursor, new_ids, batch_id="crawl_auto")
+        except Exception as exc:
+            print(f"[store] 自动标签处理失败，不影响文章入库: {exc}", flush=True)
+
     def close(self):
         if self.db is not None:
             self.db.close()
@@ -232,9 +279,19 @@ class MySqlStore:
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """
         before = self.article_count(account_id)
+        review_ids = [item.get("review_id") for item in items if item.get("review_id")]
+        links = [item.get("url") for item in items if item.get("url")]
+        existing_aids = self.has_articles(review_ids)
+        existing_links = self.has_links(links)
         with self._cursor() as cursor:
             cursor.executemany(statement, rows)
             inserted = cursor.rowcount
+            self._classify_new_articles(
+                cursor,
+                items,
+                existing_aids=existing_aids,
+                existing_links=existing_links,
+            )
         if inserted is None or inserted < 0:
             inserted = self.article_count(account_id) - before
         return int(inserted)
@@ -268,7 +325,10 @@ class MySqlStore:
                     datetime.now(),
                 ),
             )
-            return cursor.rowcount > 0
+            created = cursor.rowcount > 0
+            if created:
+                self._classify_new_articles(cursor, [item])
+            return created
 
     def article_count(self, account_id=None):
         with self._cursor() as cursor:
@@ -284,7 +344,7 @@ class MySqlStore:
     def articles(self, account_id=None, with_content=True, limit=None):
         columns = (
             "id, fakeid AS account_id, title, link AS url, digest, "
-            "create_time AS publish_time, cover, read_status, favorite, "
+            "create_time AS publish_time, cover, read_status, read_source, favorite, "
             + ("content_html, content_text" if with_content else "'' AS content_html, '' AS content_text")
         )
         sql = f"SELECT {columns} FROM article_info"

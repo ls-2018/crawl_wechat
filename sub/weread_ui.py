@@ -105,13 +105,12 @@ def auto_navigate_enabled():
 
 
 def _notify(text):
-    subprocess.run(
-        ["osascript", "-e",
-         f'display notification "{text}" with title "微信读书自动导航"'],
-        check=False,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    try:
+        from sub import notifications
+
+        notifications.notify(title="微信读书自动导航", message=text)
+    except Exception:
+        pass
 
 
 def _weread_window_pid():

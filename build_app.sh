@@ -43,7 +43,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <dict>
 	<key>CFBundleName</key><string>$APP_NAME</string>
 	<key>CFBundleDisplayName</key><string>$APP_NAME</string>
-	<key>CFBundleIdentifier</key><string>local.wechat-mp-crawler</string>
+	<key>CFBundleIdentifier</key><string>org.pythonmac.unspecified.微信公众号</string>
 	<key>CFBundleExecutable</key><string>$APP_NAME</string>
 	<key>CFBundleIconFile</key><string>AppIcon</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
@@ -132,12 +132,45 @@ iconutil -c icns /tmp/wxicon.iconset -o "$RES/AppIcon.icns" 2>/dev/null \
 # sitecustomize：由 LSEnvironment 的 WEREAD_LAUNCH 触发，引导运行 main.py 并重定向日志
 cat > "$RES/runtime/lib/python3.12/site-packages/sitecustomize.py" <<'SITESITE'
 import sys
+import os
+
+# ---- P0 防御：修正 PyInstaller bootloader fallback 的 sys.prefix ----
+# PyInstaller 旧版在某些情况下会把 sys.prefix/sys.base_prefix 硬设成
+# 编译时的 /install 占位符（launchd 守护进程启动时最容易触发，
+# 因为 argv[0] 是 "-c" 且 cwd 不是 bundle 内），导致 encodings 模块找不到。
+# 这里根据 sys.executable 的真实路径反推正确的 prefix，覆盖掉错值。
+def _fix_prefix():
+    exe = sys.executable
+    # 预期布局：.../Contents/MacOS/<APP_NAME>  （我们 cp python3.12 到这）
+    # prefix 应该就是 exe 所在的 MacOS 目录
+    if exe.endswith(("/Contents/MacOS/微信公众号",
+                      "/Contents/MacOS/WeReadCrawler")):
+        correct = os.path.dirname(exe)
+        for attr in ("prefix", "base_prefix", "exec_prefix", "base_exec_prefix"):
+            cur = getattr(sys, attr, "")
+            if cur and cur != correct:
+                setattr(sys, attr, correct)
+        # 同步修正 sys.path 里的 /install 条目
+        bad = "/install/lib/python3.12"
+        stdlib_dir = os.path.join(correct, "lib", "python3.12")
+        new_path = []
+        inserted = False
+        for p in sys.path:
+            if p.startswith(bad):
+                if not inserted:
+                    new_path.append(stdlib_dir + ".zip")
+                    new_path.append(stdlib_dir)
+                    new_path.append(os.path.join(stdlib_dir, "lib-dynload"))
+                    inserted = True
+                continue
+            new_path.append(p)
+        sys.path[:] = new_path
+
+_fix_prefix()
 
 # 必须在任何业务模块导入前关闭字节码写入；否则首次启动生成 __pycache__
 # 会改变 bundle 密封资源，导致 codesign 校验失败和 TCC 授权失配。
 sys.dont_write_bytecode = True
-
-import os
 
 # multiprocessing spawn 的子进程（web/爬虫/资源跟踪器）也继承 WEREAD_LAUNCH，
 # 但它们以 python -c 启动（argv[0] == '-c'）；登录态失效时的独立登录子进程

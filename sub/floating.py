@@ -1,3 +1,4 @@
+import json
 import math
 import os
 import subprocess
@@ -5,10 +6,16 @@ import sys
 import threading
 import time
 from pathlib import Path
+from urllib import error as urlerror
+from urllib import request as urlrequest
 
 import objc
 from AppKit import (
     NSAffineTransform,
+    NSAlert,
+    NSAlertFirstButtonReturn,
+    NSAlertSecondButtonReturn,
+    NSAlertThirdButtonReturn,
     NSApplication,
     NSApplicationActivationPolicyAccessory,
     NSBackingStoreBuffered,
@@ -40,13 +47,14 @@ from AppKit import (
     NSView,
     NSViewHeightSizable,
     NSViewWidthSizable,
+    NSWarningAlertStyle,
     NSWindow,
 )
 from Foundation import NSString, NSTimer
 
 COLLAPSED = 144
 EXPANDED_W = 360
-EXPANDED_H = 286
+EXPANDED_H = 300
 PET_SIZE = 118
 PET_FRAMES = 12
 PET_FRAME_SECONDS = 0.08
@@ -55,17 +63,69 @@ ICON_HIT = 23
 
 
 def _notify(title, subtitle, message):
-    def esc(value):
-        return str(value).replace("\\", "\\\\").replace('"', '\\"')
-
-    script = (
-        f'display notification "{esc(message)}" '
-        f'with title "{esc(title)}" subtitle "{esc(subtitle)}"'
-    )
     try:
-        subprocess.run(["osascript", "-e", script], check=False, timeout=5)
+        from sub import notifications
+
+        notifications.notify(title=title, subtitle=subtitle, message=message)
     except Exception as exc:
         print(f"[floating] 通知发送失败：{exc}", flush=True)
+
+
+def _format_bytes(value):
+    try:
+        size = float(value or 0)
+    except (TypeError, ValueError):
+        size = 0.0
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024.0 or unit == "TB":
+            return f"{int(size)} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024.0
+    return f"{size:.1f} TB"
+
+
+def _cleanup_progress_text(progress):
+    progress = progress or {}
+    phase = progress.get("phase")
+    if phase == "scan_images":
+        total = int(progress.get("accounts_total") or 0)
+        done = int(progress.get("accounts_done") or 0)
+        return f"扫描图片依赖 {done}/{total} 个公众号" if total else "正在扫描图片依赖…"
+    if phase == "scan_html":
+        return "正在核对已读文章 HTML…"
+    total = int(progress.get("total") or 0)
+    if total:
+        text = f"移动缓存文件 {int(progress.get('done') or 0)}/{total}"
+        failed = int(progress.get("failed_files") or 0)
+        if failed:
+            text += f" · 失败 {failed}"
+        return text
+    moved = int(progress.get("moved_files") or 0)
+    if moved:
+        return f"已移动 {moved} 个文件 · {_format_bytes(progress.get('moved_bytes') or 0)}"
+    return "正在清理文章缓存…"
+
+
+def _ai_progress_text(progress):
+    progress = progress or {}
+    phase = progress.get("phase")
+    if phase == "llm":
+        batch_done = int(progress.get("batch_done") or 0)
+        batch_total = int(progress.get("batch_total") or 0)
+        selected = int(progress.get("llm_selected") or 0)
+        scanned = int(progress.get("scanned") or 0)
+        scan_total = int(progress.get("scan_total") or 0)
+        scan_text = f"{scanned}/{scan_total}" if scan_total else str(scanned)
+        if batch_total:
+            return (
+                f"AI 分片 {batch_done}/{batch_total} · 候选 {selected}"
+                f" · 扫描 {scan_text}"
+            )
+        if scanned:
+            return f"AI 识别中 · 已扫描 {scan_text} 篇"
+        return "AI 识别候选中…"
+    if phase == "db_batch":
+        return f"写入标签与已读状态 · 候选 {int(progress.get('llm_selected') or 0)}"
+    return "准备 AI 候选文章…"
 
 
 class FloatingView(NSView):
@@ -139,6 +199,12 @@ class FloatingView(NSView):
     def groupMp_(self, sender):
         self.controller.group_mp()
 
+    def cleanArticles_(self, sender):
+        self.controller.clean_articles()
+
+    def autoRead_(self, sender):
+        self.controller.auto_read()
+
     def quitApp_(self, sender):
         self.controller.quit_app()
 
@@ -184,6 +250,18 @@ class FloatingApp:
         self.drag_start_origin = None
         self.drag_moved = False
         self.pointer_inside = False
+        self._cleanup_busy = False
+        self._cleanup_preview_pending = False
+        self._cleanup_preview_data = None
+        self._cleanup_preview_error = None
+        self._ai_busy = False
+        # 导出清单 / 整理分组是 subprocess 长任务（历史上用 getattr 防御读取），
+        # 这里显式初始化，供按钮执行态特效统一读取。
+        self._exporting = False
+        self._grouping = False
+        # 同步子进程是否正在执行（由状态队列的 start/progress/article 与
+        # done/error/idle 消息驱动闭环）。
+        self._sync_active = False
 
         self.app = NSApplication.sharedApplication()
         self.app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
@@ -213,7 +291,7 @@ class FloatingApp:
         self.icon_color = NSColor.colorWithCalibratedWhite_alpha_(0.96, 1.0)
         self.status_color = NSColor.colorWithCalibratedWhite_alpha_(0.82, 1.0)
         self.dot_color = NSColor.colorWithCalibratedWhite_alpha_(0.55, 1.0)
-        self.icon_scales = [1.0] * 6
+        self.icon_scales = [1.0] * 8
 
         self.text_shadow = NSShadow.alloc().init()
         self.text_shadow.setShadowColor_(
@@ -222,15 +300,27 @@ class FloatingApp:
         self.text_shadow.setShadowBlurRadius_(4.0)
         self.text_shadow.setShadowOffset_(NSMakeSize(0, -1))
 
+        # 圆盘共 8 个入口：原有 6 个功能的角度保持不变
+        # （0/45/135/180/225/315°），新增「清理文章」(90°) 与
+        # 「自动标记已读」(270°) 填入正上、正下空位，形成八向均匀布局；
+        # 全部 8 个功能同时保留在右键菜单中。
         self.icons = [
-            {"kind": "house", "hint": "打开 Web 页面", "angle": 135, "action": self.open_web},
-            {"kind": "weread", "hint": "打开微信读书", "angle": 45, "action": self.open_weread},
-            {"kind": "sync", "hint": "立即同步", "angle": 225, "action": self.sync_now},
-            {"kind": "close", "hint": "退出", "angle": 315, "action": self.quit_app},
-            {"kind": "export", "hint": "导出微信公众号清单", "angle": 180,
-             "action": self.export_mp},
             {"kind": "group", "hint": "整理公众号分组", "angle": 0,
              "action": self.group_mp},
+            {"kind": "weread", "hint": "打开微信读书", "angle": 45,
+             "action": self.open_weread},
+            {"kind": "clean", "hint": "清理文章：已读且未收藏的本地缓存",
+             "angle": 90, "action": self.clean_articles},
+            {"kind": "house", "hint": "打开 Web 页面", "angle": 135,
+             "action": self.open_web},
+            {"kind": "export", "hint": "导出微信公众号清单", "angle": 180,
+             "action": self.export_mp},
+            {"kind": "sync", "hint": "立即同步", "angle": 225,
+             "action": self.sync_now},
+            {"kind": "read", "hint": "自动标记已读：AI 确认候选并写标签",
+             "angle": 270, "action": self.auto_read},
+            {"kind": "close", "hint": "退出", "angle": 315,
+             "action": self.quit_app},
         ]
 
         width, height = COLLAPSED, COLLAPSED
@@ -282,6 +372,12 @@ class FloatingApp:
             1.0 / 30.0, self.view, "tick:", None, True
         )
         print("[floating] 罗小黑悬浮头像已启动", flush=True)
+        try:
+            from sub import notifications
+
+            notifications.prewarm()
+        except Exception as exc:
+            print(f"[floating] 通知授权预热失败：{exc}", flush=True)
 
     def _build_menu(self):
         menu = NSMenu.alloc().init()
@@ -298,6 +394,8 @@ class FloatingApp:
         add("打开 Web 页面", "openWeb:")
         add("打开微信读书", "openWeRead:")
         add("立即同步", "syncNow:")
+        add("清理已读文章缓存", "cleanArticles:")
+        add("AI 候选确认并自动已读", "autoRead:")
         add("导出微信公众号清单", "exportMp:")
         add("整理公众号分组", "groupMp:")
         menu.addItem_(NSMenuItem.separatorItem())
@@ -315,6 +413,26 @@ class FloatingApp:
         angle = math.radians(self.icons[index]["angle"])
         radius = ORBIT_RADIUS * self.progress
         return cx + radius * math.cos(angle), cy + radius * math.sin(angle)
+
+    def _icon_busy(self, index):
+        """该按钮对应的长任务是否正在执行（驱动旋转环特效）。
+
+        打开网页 / 微信读书 / 退出是瞬时动作，永远不显示执行态。
+        其余 5 个入口分别绑定各自后台任务的状态位，任务结束或异常
+        分支都会复位，保证特效不会卡死。
+        """
+        kind = self.icons[index]["kind"]
+        if kind == "clean":
+            return self._cleanup_preview_pending or self._cleanup_busy
+        if kind == "read":
+            return self._ai_busy
+        if kind == "group":
+            return self._grouping
+        if kind == "export":
+            return self._exporting
+        if kind == "sync":
+            return self._sync_active
+        return False
 
     def _mouse_inside(self):
         point = NSEvent.mouseLocation()
@@ -404,6 +522,7 @@ class FloatingApp:
         if self.status_counter >= 15:
             self.status_counter = 0
             self._poll_status()
+        self._pump_pending_dialogs()
         self.view.setNeedsDisplay_(True)
 
     # ---------- 绘制 ----------
@@ -433,19 +552,34 @@ class FloatingApp:
                 t = appear - 1.0
                 pop = 1.0 + 2.70158 * t ** 3 + 1.70158 * t ** 2
                 hovered = self.hover_index == index
+                busy = self._icon_busy(index)
                 target = 1.12 if hovered else 1.0
                 self.icon_scales[index] += (
                     target - self.icon_scales[index]
                 ) * 0.22
                 breathe = 1.0 + 0.015 * math.sin(self.tick * 2.6 + index)
+                # 执行中的按钮叠加更明显的呼吸律动，提示任务尚未结束。
+                busy_pulse = (
+                    1.0 + 0.05 * math.sin(self.tick * 5.2 + index * 0.7)
+                    if busy
+                    else 1.0
+                )
+                button_scale = (
+                    pop * self.icon_scales[index] * breathe * busy_pulse
+                )
                 self._draw_icon_button(
                     x,
                     y,
                     icon["kind"],
-                    pop * self.icon_scales[index] * breathe,
+                    button_scale,
                     appear,
                     hovered,
+                    busy,
                 )
+                if busy:
+                    self._draw_busy_ring(
+                        x, y, pop * self.icon_scales[index], appear
+                    )
 
         if progress > 0.8 and self.hover_index is not None:
             self._draw_text(
@@ -454,7 +588,7 @@ class FloatingApp:
             )
 
     # ---------- 图标按钮 ----------
-    def _draw_icon_button(self, cx, cy, kind, scale, alpha, hovered):
+    def _draw_icon_button(self, cx, cy, kind, scale, alpha, hovered, busy=False):
         radius = 17.0 * scale
         circle = NSBezierPath.bezierPathWithOvalInRect_(
             NSMakeRect(cx - radius, cy - radius, radius * 2, radius * 2)
@@ -486,14 +620,50 @@ class FloatingApp:
             NSColor.colorWithCalibratedRed_green_blue_alpha_(
                 1.0, 0.72, 0.30, 0.90 * alpha
             ).setStroke()
+            circle.setLineWidth_(1.3)
+        elif busy:
+            # 执行中的按钮用橙色描边，与顶部状态点的「任务进行中」同色。
+            NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                1.0, 0.66, 0.16, 0.95 * alpha
+            ).setStroke()
+            circle.setLineWidth_(1.5)
         else:
             NSColor.colorWithCalibratedWhite_alpha_(
                 1.0, 0.24 * alpha
             ).setStroke()
-        circle.setLineWidth_(1.0)
+            circle.setLineWidth_(1.0)
         circle.stroke()
 
         self._draw_icon_glyph(kind, cx, cy, scale, alpha)
+
+    def _draw_busy_ring(self, cx, cy, scale, alpha):
+        """长任务执行中：按钮外圈的旋转加载环（淡轨道 + 橙色圆头弧）。
+
+        旋转角直接由全局唯一的 animate 帧时钟 self.tick 驱动，不新增
+        定时器；任务状态位复位后本方法不再被调用，环与动画立即消失。
+        """
+        ring_r = 22.5 * scale
+        ring_rect = NSMakeRect(
+            cx - ring_r, cy - ring_r, ring_r * 2, ring_r * 2
+        )
+        track = NSBezierPath.bezierPathWithOvalInRect_(ring_rect)
+        NSColor.colorWithCalibratedWhite_alpha_(
+            1.0, 0.16 * alpha
+        ).setStroke()
+        track.setLineWidth_(2.3)
+        track.stroke()
+
+        start = (self.tick * 200.0) % 360.0
+        arc = NSBezierPath.bezierPath()
+        arc.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle_clockwise_(
+            NSMakePoint(cx, cy), ring_r, start, start + 96.0, False
+        )
+        NSColor.colorWithCalibratedRed_green_blue_alpha_(
+            1.0, 0.66, 0.16, 0.98 * alpha
+        ).setStroke()
+        arc.setLineWidth_(2.7)
+        arc.setLineCapStyle_(NSLineCapStyleRound)
+        arc.stroke()
 
     def _draw_icon_glyph(self, kind, cx, cy, scale, alpha):
         s = scale
@@ -511,7 +681,9 @@ class FloatingApp:
             self.text_shadow.set()
             transform = NSAffineTransform.transform()
             transform.translateXBy_yBy_(cx, cy)
-            transform.rotateByDegrees_(self.tick * 45.0)
+            # 仅在同步任务运行时旋转；空闲保持静止，避免误导为「仍在执行」。
+            sync_spin = self.tick * 45.0 if self._sync_active else 0.0
+            transform.rotateByDegrees_(sync_spin)
             transform.translateXBy_yBy_(-cx, -cy)
             transform.concat()
             # 经典刷新造型：单段约 290° 圆弧 + 末端一枚顺切向箭头，
@@ -586,6 +758,37 @@ class FloatingApp:
             path.lineToPoint_(NSMakePoint(cx + 7.0 * s, cy + 2.4 * s))
             path.lineToPoint_(NSMakePoint(cx + 7.0 * s, cy - 5.4 * s))
             path.closePath()
+        elif kind == "clean":
+            # 清理文章：垃圾桶（盖、提手、桶身、两条竖纹）
+            path.moveToPoint_(NSMakePoint(cx - 7.4 * s, cy + 4.4 * s))
+            path.lineToPoint_(NSMakePoint(cx + 7.4 * s, cy + 4.4 * s))
+            path.moveToPoint_(NSMakePoint(cx - 2.4 * s, cy + 4.4 * s))
+            path.lineToPoint_(NSMakePoint(cx - 2.4 * s, cy + 6.4 * s))
+            path.lineToPoint_(NSMakePoint(cx + 2.4 * s, cy + 6.4 * s))
+            path.lineToPoint_(NSMakePoint(cx + 2.4 * s, cy + 4.4 * s))
+            path.moveToPoint_(NSMakePoint(cx - 5.4 * s, cy + 3.8 * s))
+            path.lineToPoint_(NSMakePoint(cx - 4.6 * s, cy - 6.6 * s))
+            path.lineToPoint_(NSMakePoint(cx + 4.6 * s, cy - 6.6 * s))
+            path.lineToPoint_(NSMakePoint(cx + 5.4 * s, cy + 3.8 * s))
+            path.moveToPoint_(NSMakePoint(cx - 1.8 * s, cy + 2.0 * s))
+            path.lineToPoint_(NSMakePoint(cx - 1.6 * s, cy - 4.6 * s))
+            path.moveToPoint_(NSMakePoint(cx + 1.8 * s, cy + 2.0 * s))
+            path.lineToPoint_(NSMakePoint(cx + 1.6 * s, cy - 4.6 * s))
+        elif kind == "read":
+            # 自动标记已读：粗对勾
+            NSGraphicsContext.saveGraphicsState()
+            self.text_shadow.set()
+            NSColor.colorWithCalibratedWhite_alpha_(0.97, alpha).setStroke()
+            tick = NSBezierPath.bezierPath()
+            tick.moveToPoint_(NSMakePoint(cx - 6.8 * s, cy - 0.6 * s))
+            tick.lineToPoint_(NSMakePoint(cx - 2.0 * s, cy - 5.4 * s))
+            tick.lineToPoint_(NSMakePoint(cx + 7.2 * s, cy + 5.2 * s))
+            tick.setLineWidth_(2.5 * s)
+            tick.setLineCapStyle_(NSLineCapStyleRound)
+            tick.setLineJoinStyle_(NSLineJoinStyleRound)
+            tick.stroke()
+            NSGraphicsContext.restoreGraphicsState()
+            return
         else:
             path.moveToPoint_(NSMakePoint(cx - 5.4 * s, cy - 5.4 * s))
             path.lineToPoint_(NSMakePoint(cx + 5.4 * s, cy + 5.4 * s))
@@ -739,6 +942,32 @@ class FloatingApp:
             if not isinstance(message, dict):
                 continue
             kind = message.get("type")
+            # 同步按钮执行态独立闭环：无论状态条当前归哪个任务显示，
+            # 都依据队列消息维护 _sync_active，确保旋转环能及时亮起/消失。
+            if kind in ("start", "progress", "article"):
+                self._sync_active = True
+            elif kind in ("done", "error", "idle"):
+                self._sync_active = False
+            # 定期自动清理（10min 轮）—— 让悬浮条「清理」图标亮旋转环
+            if kind == "cleanup_start":
+                self._cleanup_busy = True
+                self.status_text = "自动清理缓存中…"
+                self._set_busy_dot(True)
+            elif kind == "cleanup_done":
+                self._cleanup_busy = False
+                msg = str(message.get("message") or "自动清理完成")
+                self.status_text = msg
+                self._set_busy_dot(False)
+            # 用户主动触发的本机长任务进行中时，状态条和状态点归该任务
+            # 所有；队列消息仍照常取走丢弃，避免恢复后积压刷屏。
+            if (
+                self._cleanup_busy
+                or self._ai_busy
+                or self._cleanup_preview_pending
+                or self._grouping
+                or self._exporting
+            ):
+                continue
             if kind == "start":
                 self.status_text = "同步中…"
                 self.pet_active = True
@@ -841,8 +1070,12 @@ class FloatingApp:
             from sub import runtime_state
             runtime_state.mark_sync_requested("floating")
         except Exception:
-            pass
-        # sync 子进程通过 intent 文件唤醒；不要在这里获取跨进程事件锁。
+            # 唤醒信号写入失败时不显示执行态，避免按钮一直空转。
+            self._sync_active = False
+        else:
+            # sync 子进程通过 intent 文件唤醒；点击后立即亮环，
+            # 后续由 done/error/idle 队列消息收敛。
+            self._sync_active = True
         self.status_text = "等待同步…"
         self.dot_color = NSColor.colorWithCalibratedRed_green_blue_alpha_(
             0.96, 0.62, 0.04, 1.0
@@ -945,6 +1178,353 @@ class FloatingApp:
                 self.status_text = "公众号分组整理失败"
             finally:
                 self._grouping = False
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    # ---------- 本机 Web 任务（清理文章 / AI 自动已读） ----------
+    def _api_request(self, method, path, payload=None, timeout=60):
+        url = f"http://127.0.0.1:{self.port}{path}"
+        data = None
+        headers = {}
+        if payload is not None:
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        request = urlrequest.Request(
+            url, data=data, headers=headers, method=method.upper()
+        )
+        # 悬浮球只访问本机 Flask；显式绕过系统代理，避免代理软件拦截 loopback。
+        opener = urlrequest.build_opener(urlrequest.ProxyHandler({}))
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                body = response.read().decode("utf-8", "replace")
+        except urlerror.HTTPError as exc:
+            detail = ""
+            try:
+                parsed = json.loads(exc.read().decode("utf-8", "replace"))
+                detail = str(parsed.get("message") or "")
+            except Exception:
+                pass
+            raise RuntimeError(detail or f"本机服务返回 HTTP {exc.code}") from exc
+        except urlerror.URLError as exc:
+            raise RuntimeError(f"无法连接本机服务：{exc.reason}") from exc
+        try:
+            parsed = json.loads(body)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError("本机服务返回内容无法解析") from exc
+        if int(parsed.get("status") or 200) >= 400:
+            raise RuntimeError(str(parsed.get("message") or "请求被本机服务拒绝"))
+        return parsed.get("data")
+
+    def _alert(self, title, message, buttons):
+        alert = NSAlert.alloc().init()
+        alert.setAlertStyle_(NSWarningAlertStyle)
+        alert.setMessageText_(title)
+        alert.setInformativeText_(message)
+        for button_title in buttons:
+            alert.addButtonWithTitle_(button_title)
+        self.app.activateIgnoringOtherApps_(True)
+        return alert.runModal()
+
+    def _set_busy_dot(self, busy=True):
+        if busy:
+            self.dot_color = NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                0.96, 0.62, 0.04, 1.0
+            )
+        else:
+            self.dot_color = NSColor.colorWithCalibratedWhite_alpha_(0.55, 1.0)
+        self.view.setNeedsDisplay_(True)
+
+    def clean_articles(self):
+        """清理已读且未收藏文章的本地 HTML / 独占图片（与网页同一安全流程）。"""
+        if self._cleanup_busy:
+            self.status_text = "文章清理进行中，可在网页查看进度"
+            return
+        if self._cleanup_preview_pending:
+            return
+        self._cleanup_preview_pending = True
+        self._cleanup_preview_data = None
+        self._cleanup_preview_error = None
+        self.status_text = "正在扫描已读未收藏缓存…"
+        self._set_busy_dot(True)
+
+        def _preview():
+            try:
+                data = self._api_request(
+                    "GET",
+                    "/context-cleanup/preview?include_images=0",
+                    timeout=180,
+                )
+                self._cleanup_preview_data = data or {}
+            except Exception as exc:
+                self._cleanup_preview_error = str(exc)
+
+        threading.Thread(target=_preview, daemon=True).start()
+
+    def _pump_pending_dialogs(self):
+        """预览请求在后台线程完成，回到主线程弹出 NSAlert。"""
+        if not self._cleanup_preview_pending:
+            return
+        if self._cleanup_preview_data is None and self._cleanup_preview_error is None:
+            return
+        self._cleanup_preview_pending = False
+        data = self._cleanup_preview_data or {}
+        error = self._cleanup_preview_error
+        self._cleanup_preview_data = None
+        self._cleanup_preview_error = None
+
+        if error:
+            self._set_busy_dot(False)
+            self.status_text = "清理扫描失败"
+            self._alert("扫描文章缓存失败", str(error)[:500], ["知道了"])
+            return
+        if not data.get("context_exists"):
+            self._set_busy_dot(False)
+            self.status_text = "缓存目录不存在"
+            self._alert(
+                "无法清理",
+                "缓存目录不存在：\n" + str(data.get("context_dir") or "~/.wechat_crawler/context"),
+                ["知道了"],
+            )
+            return
+        matched = int(data.get("matched_html_files") or 0)
+        if matched <= 0:
+            self._set_busy_dot(False)
+            self.status_text = "没有可清理的文章缓存"
+            self._alert(
+                "无需清理",
+                "没有找到可安全清理的已读未收藏文章 HTML 缓存。",
+                ["好"],
+            )
+            return
+
+        message = (
+            f"已读未收藏文章：{int(data.get('db_candidate_articles') or 0)} 篇\n"
+            f"匹配本地 HTML：{matched} 个（{_format_bytes(data.get('html_bytes') or 0)}）\n\n"
+            "确认后会扫描公众号 images 目录，仅清理不被任何保留文章引用的独占图片，"
+            "共享图片不会删除。\n\n"
+            "文件将移入 macOS 废纸篓，并生成 CSV 审计清单。"
+        )
+        result = self._alert("确认清理已读文章缓存？", message, ["确认清理", "取消"])
+        if result != NSAlertFirstButtonReturn:
+            self._set_busy_dot(False)
+            self.status_text = "已取消清理"
+            return
+        self._start_cleanup_job()
+
+    def _start_cleanup_job(self):
+        self._cleanup_busy = True
+        self.status_text = "正在启动清理任务…"
+        self._set_busy_dot(True)
+
+        def _run():
+            try:
+                self._api_request(
+                    "POST",
+                    "/context-cleanup/job",
+                    {"confirmed": True, "include_images": True},
+                    timeout=30,
+                )
+            except Exception as exc:
+                self._cleanup_busy = False
+                self.status_text = "清理启动失败"
+                self.dot_color = NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                    0.94, 0.27, 0.27, 1.0
+                )
+                self.view.setNeedsDisplay_(True)
+                _notify("清理文章缓存失败", str(exc)[:160], "")
+                return
+
+            last_text = ""
+            poll_errors = 0
+            while True:
+                time.sleep(2.0)
+                try:
+                    job = self._api_request(
+                        "GET", "/context-cleanup/job", timeout=30
+                    ) or {}
+                    poll_errors = 0
+                except Exception:
+                    poll_errors += 1
+                    if poll_errors >= 150:
+                        self._cleanup_busy = False
+                        self.status_text = "清理进度查询中断"
+                        self._set_busy_dot(False)
+                        return
+                    continue
+
+                if job.get("running"):
+                    text = _cleanup_progress_text(job.get("progress"))
+                    if text != last_text:
+                        last_text = text
+                        self.status_text = text
+                        self.view.setNeedsDisplay_(True)
+                    continue
+
+                self._cleanup_busy = False
+                error = str(job.get("error") or "")
+                if error:
+                    self.status_text = "文章清理失败"
+                    self.dot_color = NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                        0.94, 0.27, 0.27, 1.0
+                    )
+                    self.view.setNeedsDisplay_(True)
+                    _notify("清理文章缓存失败", error[:180], "")
+                    return
+
+                result = job.get("result") or {}
+                moved = int(result.get("moved_files") or 0)
+                failed = int(result.get("failed_files") or 0)
+                size_text = _format_bytes(result.get("moved_bytes") or 0)
+                if failed:
+                    self.status_text = f"清理完成：移动 {moved} 个，失败 {failed}"
+                    self.dot_color = NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                        0.96, 0.62, 0.04, 1.0
+                    )
+                else:
+                    self.status_text = f"已清理 {moved} 个文件 · {size_text}"
+                    self.dot_color = NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                        0.13, 0.77, 0.37, 1.0
+                    )
+                self.view.setNeedsDisplay_(True)
+                _notify(
+                    "文章缓存清理完成",
+                    f"移动 {moved} 个文件（{size_text}）"
+                    + (f"，失败 {failed} 个" if failed else ""),
+                    "审计清单见 data/context_cleanup/",
+                )
+                return
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def auto_read(self):
+        """AI 确认候选并自动标记已读（与网页「AI 确认候选并已读」同一任务）。"""
+        if self._ai_busy:
+            self.status_text = "AI 标记任务进行中，可在网页查看进度"
+            return
+        result = self._alert(
+            "AI 确认候选并自动标记已读",
+            "对规则候选调用本机 AI 逐条确认：\n"
+            "• 确认的文章写入标签并真实标记为已读\n"
+            "• AI 无效或低置信时使用规则兜底\n"
+            "• 已收藏文章始终保护，不会标记\n\n"
+            "建议先处理 100 篇试点；处理全部候选耗时较长。\n"
+            "「仅新增」只扫上次完整扫描之后新入库的未读文章。",
+            ["先处理 100 篇", "处理全部候选", "仅新增（增量）", "取消"],
+        )
+        if result == NSAlertFirstButtonReturn:
+            max_articles = 100
+            scan_mode = "full"
+        elif result == NSAlertSecondButtonReturn:
+            max_articles = 0
+            scan_mode = "full"
+        elif result == NSAlertThirdButtonReturn:
+            max_articles = 0
+            scan_mode = "incremental"
+        else:
+            self.status_text = "已取消 AI 标记"
+            return
+        self._start_ai_job(max_articles, scan_mode)
+
+    def _start_ai_job(self, max_articles, scan_mode="full"):
+        self._ai_busy = True
+        self.status_text = "正在启动 AI 标记任务…"
+        self._set_busy_dot(True)
+
+        def _run():
+            try:
+                self._api_request(
+                    "POST",
+                    "/labels/ai-candidate-job",
+                    {
+                        "max_articles": max_articles,
+                        "batch_size": 100,
+                        "scan_mode": scan_mode,
+                    },
+                    timeout=30,
+                )
+            except Exception as exc:
+                self._ai_busy = False
+                self.pet_active = False
+                self.pet_phase = 0.0
+                self.status_text = "AI 标记启动失败"
+                self.dot_color = NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                    0.94, 0.27, 0.27, 1.0
+                )
+                self.view.setNeedsDisplay_(True)
+                _notify("AI 自动标记已读失败", str(exc)[:160], "")
+                return
+
+            last_text = ""
+            poll_errors = 0
+            while True:
+                time.sleep(3.0)
+                try:
+                    job = self._api_request(
+                        "GET", "/labels/ai-candidate-job", timeout=30
+                    ) or {}
+                    poll_errors = 0
+                except Exception:
+                    poll_errors += 1
+                    if poll_errors >= 150:
+                        self._ai_busy = False
+                        self.pet_active = False
+                        self.pet_phase = 0.0
+                        self.status_text = "AI 进度查询中断"
+                        self._set_busy_dot(False)
+                        return
+                    continue
+
+                if job.get("running"):
+                    text = _ai_progress_text(job.get("progress"))
+                    if text != last_text:
+                        last_text = text
+                        self.status_text = text
+                        # AI 任务进行中，让罗小黑也跳起来
+                        self.pet_active = True
+                        self.dot_color = NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                            0.96, 0.62, 0.04, 1.0
+                        )
+                        self.view.setNeedsDisplay_(True)
+                    continue
+
+                self._ai_busy = False
+                self.pet_active = False
+                self.pet_phase = 0.0
+                error = str(job.get("error") or "")
+                if error:
+                    self.status_text = "AI 标记失败"
+                    self.dot_color = NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                        0.94, 0.27, 0.27, 1.0
+                    )
+                    self.view.setNeedsDisplay_(True)
+                    _notify("AI 自动标记已读失败", error[:180], "")
+                    return
+
+                summary = job.get("summary") or {}
+                stats = summary.get("llm_stats") or {}
+                confirmed = int(stats.get("confirmed") or 0)
+                fallback = int(stats.get("fallback") or 0)
+                failed = int(stats.get("failed") or 0)
+                marked = int(summary.get("read_will_mark") or 0)
+                candidates = int(summary.get("candidate_articles") or 0)
+                self.status_text = (
+                    f"AI 已读完成：确认 {confirmed} · 兜底 {fallback} · 标记 {marked}"
+                )
+                if failed:
+                    self.dot_color = NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                        0.96, 0.62, 0.04, 1.0
+                    )
+                else:
+                    self.dot_color = NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                        0.13, 0.77, 0.37, 1.0
+                    )
+                self.view.setNeedsDisplay_(True)
+                _notify(
+                    "AI 候选标记已读完成",
+                    f"候选 {candidates} 篇，AI 确认 {confirmed}，规则兜底 {fallback}",
+                    f"标记已读 {marked} 篇" + (f"，失败 {failed}" if failed else ""),
+                )
+                return
 
         threading.Thread(target=_run, daemon=True).start()
 

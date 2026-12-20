@@ -23,3 +23,4 @@ build
 /unread_no_value_candidates.csv
 /unread_nontech_candidates.csv
 /unread_content.jsonl
+/.trae/
