@@ -69,7 +69,10 @@ MYSQL_PASSWORD = os.getenv("DB_PASSWORD", "wechat123")
 MYSQL_DB = os.getenv("QUERY_DB", "wechat_query")
 
 CONFIG_DIR = Path(os.environ.get("WEREAD_CRAWLER_CONFIG_DIR", Path.home() / ".config" / "weread-crawler"))
-DATA_DIR = Path(os.environ.get("WEREAD_CRAWLER_DATA_DIR", PROJECT_ROOT / "data"))
+# 打包版必须写包外目录：往 .app 内写运行期文件会破坏代码签名封条
+DATA_DIR = Path(os.environ.get("WEREAD_CRAWLER_DATA_DIR")
+                or (Path.home() / ".wechat_crawler" / "data" if PACKAGED
+                    else PROJECT_ROOT / "data"))
 DB_PATH = Path(os.environ.get("WEREAD_CRAWLER_DB", DATA_DIR / "weread.db"))
 SESSION_PATH = CONFIG_DIR / "session.json"
 QR_PATH = CONFIG_DIR / "login_qr.svg"

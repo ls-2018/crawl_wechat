@@ -33,7 +33,7 @@ body {
   color: var(--text);
 }
 
-/* ===== 按钮：只改颜色，不搞动效 ===== */
+/* ===== 按钮：默认描边轻量款，只有主操作实心 ===== */
 .layui-btn {
   border-radius: 6px;
   padding: 0 14px;
@@ -42,21 +42,32 @@ body {
   font-size: 13px;
   font-weight: normal;
   letter-spacing: 0;
-  border: 1px solid transparent;
+  border: 1px solid var(--border);
 }
-.layui-btn-normal, .layui-btn-warm, .layui-btn-danger,
-.layui-btn:not(.layui-btn-primary):not(.layui-btn-disabled) {
+.layui-btn:not(.layui-btn-primary):not(.layui-btn-normal):not(.layui-btn-disabled) {
+  background: white!important;
+  border-color: var(--border)!important;
+  color: var(--text)!important;
+}
+.layui-btn:not(.layui-btn-primary):not(.layui-btn-normal):not(.layui-btn-disabled):hover {
+  border-color: var(--primary)!important;
+  color: var(--primary)!important;
+}
+.layui-btn-normal {
   background: var(--primary)!important;
   border-color: var(--primary)!important;
   color: white!important;
 }
-.layui-btn-normal:hover, .layui-btn-warm:hover, .layui-btn-danger:hover,
-.layui-btn:not(.layui-btn-primary):not(.layui-btn-disabled):hover {
+.layui-btn-normal:hover {
   background: var(--primary-dark)!important;
   border-color: var(--primary-dark)!important;
-  transform: none!important;
-  box-shadow: none!important;
 }
+.layui-btn-warm:not(.layui-btn-normal) { color: #d97706!important; }
+.layui-btn-warm:not(.layui-btn-normal):hover { border-color: #d97706!important; }
+.layui-btn-danger:not(.layui-btn-normal) { color: #ef4444!important; }
+.layui-btn-danger:not(.layui-btn-normal):hover { border-color: #ef4444!important; }
+.layui-btn-normal:hover,
+.layui-btn:hover { transform: none!important; box-shadow: none!important; }
 .layui-btn-primary {
   border: 1px solid var(--border)!important;
   background: white!important;
@@ -74,7 +85,8 @@ body {
   box-shadow: none!important;
   border: 1px solid var(--border)!important;
 }
-.layui-table-view .layui-table { background: white; }
+.layui-table-view .layui-table { background: white; font-size: 13px; }
+.layui-table-view .layui-table-cell { font-size: 13px; height: 38px; line-height: 38px; padding: 0 8px; }
 .layui-table-view .layui-table thead tr th {
   background: #f5f7fa!important;      /* 很浅的灰表头，分层但不扎眼 */
   color: var(--text-muted)!important;
@@ -127,26 +139,162 @@ body {
   box-shadow: none!important;
 }
 
-/* ===== 复选框 ===== */
-.layui-form-checkbox {
-  height: 30px!important;
-  line-height: 30px!important;
+/* ===== 复选框：默认皮肤做成 chip 开关 ===== */
+.layui-form-checkbox:not([lay-skin=primary]):not([lay-skin=switch]) {
+  height: 28px!important;
+  line-height: 28px!important;
   border-radius: 6px!important;
   border: 1px solid var(--border)!important;
   background: white!important;
-  padding: 0 10px!important;
-  margin-right: 4px!important;
+  color: var(--text)!important;
+  padding: 0 12px!important;
+  margin: 0 6px 0 0!important;
+  font-size: 13px;
 }
-.layui-form-checkbox[lay-skin=primary] {
+.layui-form-checkbox:not([lay-skin=primary]) > i { display: none!important; }
+.layui-form-checkbox:not([lay-skin=primary]):hover { border-color: var(--primary)!important; color: var(--primary)!important; }
+.layui-form-checkbox:not([lay-skin=primary]).layui-form-checked {
   background: var(--primary)!important;
   border-color: var(--primary)!important;
   color: white!important;
 }
-.layui-form-checkbox[lay-skin=primary] i {
-  background: white!important;
-  border-color: white!important;
+
+/* ===== 复选框：primary 皮肤（表格勾选 / 公众号多选）画成自定义方框 ===== */
+.layui-form-checkbox[lay-skin=primary] {
+  position: relative;
+  display: inline-block!important;
+  width: auto!important;
+  height: 22px!important;
+  line-height: 22px!important;
+  margin: 0 14px 0 0!important;
+  padding: 0 0 0 22px!important;
+  border: none!important;
+  background: transparent!important;
+  font-size: 13px;
+  color: var(--text);
+  cursor: pointer;
+  vertical-align: middle;
 }
-.layui-form-radio > i { color: var(--primary)!important; }
+.layui-form-checkbox[lay-skin=primary] > span { padding: 0!important; margin: 0!important; color: inherit; background: transparent; }
+.layui-form-checkbox[lay-skin=primary] > i {
+  position: absolute!important;
+  left: 0!important;
+  top: 3px!important;
+  width: 15px!important;
+  height: 15px!important;
+  border: 1.5px solid #c3cad6;
+  border-radius: 4px;
+  background: #fff;
+  box-sizing: border-box;
+  font-size: 0!important;   /* 干掉 icon 字体自带的勾 */
+  color: transparent!important;
+}
+.layui-form-checkbox[lay-skin=primary]:hover > i { border-color: var(--primary); }
+.layui-form-checkbox[lay-skin=primary].layui-form-checked > i {
+  background: var(--primary)!important;
+  border-color: var(--primary)!important;
+}
+.layui-form-checkbox[lay-skin=primary].layui-form-checked > i::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 1px;
+  width: 4px;
+  height: 8px;
+  border: solid #fff;
+  border-width: 0 1.6px 1.6px 0;
+  transform: rotate(45deg);
+}
+/* 表格里的勾选列：无文字，居中一个方框即可 */
+.layui-table-cell .layui-form-checkbox[lay-skin=primary] { margin: 0!important; }
+
+/* ===== 单选框：隐藏 layui 图标字体，画成自定义圆点 ===== */
+.layui-form-radio {
+  display: inline-flex!important;
+  align-items: center;
+  height: 22px!important;
+  margin: 0 16px 0 0!important;
+  padding: 0!important;
+  font-size: 13px!important;
+  color: var(--text)!important;
+  cursor: pointer;
+  vertical-align: middle;
+}
+.layui-form-radio > i { display: none!important; }
+.layui-form-radio::before {
+  content: "";
+  flex: none;
+  box-sizing: border-box;
+  width: 15px;
+  height: 15px;
+  margin-right: 6px;
+  border: 1.5px solid #c3cad6;
+  border-radius: 50%;
+  background: #fff;
+}
+.layui-form-radio:hover { color: var(--text)!important; }
+.layui-form-radio:hover::before { border-color: var(--primary); }
+.layui-form-radio > div {
+  margin: 0!important;
+  padding: 0!important;
+  font-size: 13px!important;
+  line-height: 1!important;
+  color: inherit!important;
+  background: transparent!important;
+}
+.layui-form-radio.layui-form-radioed::before {
+  border-color: var(--primary);
+  background: var(--primary);
+  box-shadow: inset 0 0 0 3.5px #fff;
+}
+.layui-form-radio.layui-form-radioed,
+.layui-form-radio.layui-form-radioed > div { color: var(--primary)!important; }
+
+/* ===== 开关：小号胶囊 ===== */
+.layui-form-switch {
+  position: relative;
+  min-width: 40px!important;
+  height: 20px!important;
+  line-height: 20px!important;
+  top: 0!important;
+  margin: 0!important;
+  padding: 0 6px!important;
+  border: none!important;
+  border-radius: 10px!important;
+  background: #d7dce5!important;
+  box-sizing: border-box;
+}
+.layui-form-switch > i {
+  position: absolute;
+  left: 2px!important;
+  top: 2px!important;
+  width: 16px!important;
+  height: 16px!important;
+  margin: 0!important;
+  border: none!important;
+  border-radius: 50%!important;
+  background: #fff!important;
+  font-size: 0!important;
+}
+.layui-form-switch > em {
+  padding: 0!important;
+  margin: 0!important;
+  font-size: 0!important;
+  color: transparent!important;
+}
+.layui-form-onswitch { background: var(--success)!important; }
+.layui-form-onswitch > i { left: calc(100% - 18px)!important; margin-left: 0!important; background: #fff!important; }
+
+/* 兜底：若 layui 渲染未生效，原生控件也保持主题色、尺寸一致 */
+.filter-card input[type=radio],
+.filter-card input[type=checkbox] {
+  width: 15px;
+  height: 15px;
+  margin: 0 5px 0 0;
+  vertical-align: middle;
+  accent-color: var(--primary);
+}
+.filter-card label { font-size: 13px; color: var(--text); }
 
 /* ===== 主容器 ===== */
 .layui-layout-admin .layui-main {
@@ -167,9 +315,16 @@ body {
 }
 .filter-card .layui-form {
   display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: stretch;
+}
+.filter-card .layui-form-item {
+  display: flex;
   flex-wrap: wrap;
-  gap: 8px 12px;
+  gap: 10px 18px;
   align-items: center;
+  width: 100%;
 }
 .filter-card .group {
   float: none!important;
@@ -179,6 +334,17 @@ body {
   align-items: center;
 }
 .group { float: none!important; margin-right: 0!important; }
+.filter-card .layui-form-item { margin-bottom: 0!important; clear: none; }
+.filter-card .layui-form-label {
+  float: none!important;
+  width: auto!important;
+  padding: 0!important;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.filter-card .layui-input-block { margin-left: 0!important; min-height: 0!important; }
+.filter-card .layui-inline { margin-right: 0!important; }
+.filter-card .group { gap: 10px; }
 
 .label-filter-group { min-width: 200px; }
 
@@ -213,7 +379,7 @@ body {
 .label-tag[data-name^="云"] { background: #0ea5e9; }
 .label-tag[data-name^="架构"] { background: #14b8a6; }
 
-.article-label-cell { max-width: 230px; }
+.article-label-cell { max-width: 190px; }
 
 .label-add-btn {
   display: inline-block;
@@ -285,6 +451,29 @@ body {
 
 /* ===== 弹窗：只圆角不影 ===== */
 .layui-layer { border-radius: 10px!important; overflow: hidden; box-shadow: none!important; }
+/* 页面类弹窗：限制最大高度，内容超出时内部滚动，按钮区始终可见 */
+.layui-layer.layui-layer-page {
+  max-height: calc(100vh - 40px);
+  display: flex;
+  flex-direction: column;
+}
+.layui-layer-page > .layui-layer-title { flex: none; }
+.layui-layer-page > .layui-layer-btn { flex: none; }
+.layui-layer-page > .layui-layer-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: auto!important;
+  overflow-y: auto!important;
+}
+/* 弹窗里的原生单选/复选统一主题色 */
+.layui-layer input[type=radio],
+.layui-layer input[type=checkbox] {
+  accent-color: var(--primary);
+  width: 14px;
+  height: 14px;
+  vertical-align: -2px;
+  margin-right: 6px;
+}
 .layui-layer-title {
   background: #f5f7fa!important;
   color: var(--text)!important;
@@ -305,6 +494,16 @@ body {
 }
 
 /* ===== 分页：最朴素 ===== */
+/* layui 默认给 .layui-table-page 固定 43px 高 + overflow:hidden，
+   分页条边距一大就会被裁掉一截，这里放开高度 */
+.layui-table-view .layui-table-page {
+  height: auto!important;
+  overflow: visible!important;
+  margin: 0!important;
+  padding: 2px 0 12px;
+  border-top: 1px solid var(--border);
+}
+.layui-table-view .layui-laypage { margin: 8px 0 0 10px!important; }
 .layui-laypage {
   margin: 14px 0 4px!important;
   display: flex;
@@ -366,12 +565,45 @@ body {
 }
 .layui-table-tool .layui-table-tool-self { display: flex; gap: 4px; }
 
+/* ===== 工具栏按钮计数徽标：浅灰胶囊，主按钮内为半透明白 ===== */
+.layui-btn .layui-badge {
+  margin-left: 6px;
+  padding: 0 6px;
+  height: 18px;
+  line-height: 18px;
+  border-radius: 9px;
+  font-size: 11px;
+  background: #eef1f6!important;
+  color: var(--text-muted)!important;
+}
+.layui-btn-normal .layui-badge {
+  background: rgba(255, 255, 255, .25)!important;
+  color: #fff!important;
+}
+
+/* ===== 标题列：链接 + 封面缩略图 ===== */
+.article-title-link { color: var(--primary-dark); }
+.article-title-link:hover { color: var(--primary); text-decoration: underline; }
+.article-cover {
+  display: inline-block;
+  width: 44px;
+  height: 26px;
+  object-fit: cover;
+  border-radius: 4px;
+  background: #f0f2f5;
+  vertical-align: -6px;
+  margin-right: 8px;
+}
+
 .layui-form-label { color: var(--text-muted); }
 .layui-form-select dl {
   border-radius: 6px!important;
   box-shadow: none!important;
   border: 1px solid var(--border)!important;
-  overflow: hidden;
+  max-height: 300px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
 }
 </style>
 
@@ -393,17 +625,17 @@ body {
                     <div class=" group">
                         <label class="layui-form-label">阅读状态</label>
                         <div class="layui-input-block">
-                            <input type="radio" name="read" title="Y" lay-filter="read-radio-filter" value="Y">
-                            <input type="radio" name="read" title="N" lay-filter="read-radio-filter" value="N" checked>
-                            <input type="radio" name="read" title="ALL" lay-filter="read-radio-filter" value="ALL">
+                            <input type="radio" name="read" title="已读" lay-filter="read-radio-filter" value="Y">
+                            <input type="radio" name="read" title="未读" lay-filter="read-radio-filter" value="N" checked>
+                            <input type="radio" name="read" title="全部" lay-filter="read-radio-filter" value="ALL">
                         </div>
                     </div>
                     <div class="group">
                         <label class="layui-form-label">收藏</label>
                         <div class="layui-input-block">
-                            <input type="radio" name="fav" title="Y" lay-filter="fav-radio-filter" value="Y">
-                            <input type="radio" name="fav" title="N" lay-filter="fav-radio-filter" value="N" checked>
-                            <input type="radio" name="fav" title="ALL" lay-filter="fav-radio-filter" value="ALL">
+                            <input type="radio" name="fav" title="已收藏" lay-filter="fav-radio-filter" value="Y">
+                            <input type="radio" name="fav" title="未收藏" lay-filter="fav-radio-filter" value="N" checked>
+                            <input type="radio" name="fav" title="全部" lay-filter="fav-radio-filter" value="ALL">
                         </div>
                     </div>
 
@@ -420,12 +652,14 @@ body {
                     <div class="group">
                         <div class="layui-inline">
                             <label for="demoReload"></label>
-                            <input class="layui-input" name="id" id="demoReload" autocomplete="on">
+                            <input class="layui-input" name="id" id="demoReload" autocomplete="on"
+                                   placeholder="搜索标题 / 作者" style="width:200px;">
                         </div>
-                        <button class="layui-btn" data-type="reload" id="search">搜索</button>
-                        <button type="button" class="layui-btn layui-btn-primary" id="manageLabels">标签管理</button>
+                        <button class="layui-btn layui-btn-normal" data-type="reload" id="search">搜索</button>
+                        <button type="button" class="layui-btn" id="manageLabels">标签管理</button>
                         <button type="button" class="layui-btn layui-btn-normal" id="aiCandidateReadBtn">AI 打标 / 自动已读</button>
                         <button type="button" class="layui-btn layui-btn-warm" id="cleanReadContextBtn">清理已读缓存</button>
+                        <button type="button" class="layui-btn" id="offlineDownloadBtn"><i class="layui-icon layui-icon-download-circle" style="margin-right:4px;"></i>离线下载全部</button>
                     </div>
                 </div>
 
@@ -504,6 +738,7 @@ body {
                 </div>
             </form>
 
+            <div class="layui-form" lay-filter="labelAdminForm">
             <table class="layui-table" id="labelAdminTable">
                 <thead>
                 <tr>
@@ -517,6 +752,7 @@ body {
                 </thead>
                 <tbody id="labelAdminBody"></tbody>
             </table>
+            </div>
         </div>
         </script>
     </div>
@@ -552,6 +788,12 @@ body {
     var labelCache = [];
     var labelLayerIndex = null;
     var articleLabelLayerIndex = null;
+
+    // 弹窗尺寸随视口收缩，避免小屏下底部按钮被裁掉
+    function layerArea(w, h) {
+        return [Math.min(w, window.innerWidth - 40) + 'px',
+                Math.max(280, Math.min(h, window.innerHeight - 140)) + 'px'];
+    }
 
     function escapeHtml(value) {
         return String(value == null ? '' : value)
@@ -609,6 +851,9 @@ body {
         var dropdown = layui.dropdown;
         var layer = layui.layer;
         var $ = layui.$;
+        // 显式渲染筛选区的 radio/checkbox/select，避免个别环境下未自动渲染
+        // 导致只剩原生圆圈、看不到文字
+        form.render();
         // 创建渲染实例
         table.render({
             elem: '#test',
@@ -622,18 +867,18 @@ body {
                     {type: 'checkbox', fixed: 'left'},
                     // {field: 'fakeid', title: '_', sort: true, width: 5,},
                     {field: 'num', title: '序号', width: 60,},
-                    {field: 'account_name', title: '公众号', sort: true, width: 180,},
-                    {field: 'author_name', title: '作者', width: 140,},
+                    {field: 'account_name', title: '公众号', sort: true, width: 150,},
+                    {field: 'author_name', title: '作者', width: 110,},
                     {
                         field: 'labels',
                         title: '标签',
-                        width: 235,
+                        width: 200,
                         templet: articleLabelsCell
                     },
                     {
                         field: 'create_time',
                         title: '创建时间',
-                        width: 200,
+                        width: 165,
                         sort: true,
                         totalRow: true,
                         templet: function (d) {
@@ -663,16 +908,11 @@ body {
                         sort: true,
                         templet:
                             function (d) {
-                                return `<a href="${d.link}" target="_blank" style='color:blue'>
-                                          <img referrerPolicy="no-referrer" class="lazy-img" type="image" data-src="${d.cover}" style="width:50px;height:20px">
+                                return `<a href="${d.link}" target="_blank" class="article-title-link">
+                                          <img referrerPolicy="no-referrer" class="lazy-img article-cover" data-src="${d.cover}">
                                           ${d.title}
                                       </a>`
                             }
-                    },
-                    {
-                        field: 'link',
-                        title: '链接',
-                        width: 1,
                     },
                     {
                         field: 'favorite',
@@ -958,13 +1198,14 @@ body {
                     + '<td><span class="label-color-dot" style="background:' + escapeHtml(label.color || '#1E9FFF') + '"></span>'
                     + '<b>' + escapeHtml(label.name) + '</b><br><span style="color:#999;font-size:12px;">' + escapeHtml(label.code || '') + '</span></td>'
                     + '<td>' + escapeHtml(label.article_count || 0) + '</td>'
-                    + '<td>' + (Number(label.auto_read) === 1 ? '<span class="layui-badge">自动已读</span>' : '否') + '</td>'
+                    + '<td><input type="checkbox" lay-skin="switch" lay-text="是|否" lay-filter="labelAutoReadSwitch" data-id="' + escapeHtml(label.id) + '"' + (Number(label.auto_read) === 1 ? ' checked' : '') + '></td>'
                     + '<td style="font-size:12px;line-height:1.7;">' + details.join('<br>') + '</td>'
                     + '<td><button type="button" class="layui-btn layui-btn-xs js-edit-label" data-id="' + escapeHtml(label.id) + '">编辑</button>'
                     + '<button type="button" class="layui-btn layui-btn-danger layui-btn-xs js-delete-label" data-id="' + escapeHtml(label.id) + '">删除</button></td>'
                     + '</tr>';
             }).join('');
             $('#labelAdminBody').html(rows || '<tr><td colspan="6" style="text-align:center;color:#999;">暂无标签</td></tr>');
+            form.render('checkbox', 'labelAdminForm');
         }
 
         function loadAdminLabels() {
@@ -973,6 +1214,27 @@ body {
                 renderAdminLabels(labelCache);
             });
         }
+
+        // 列内直接切换「自动已读」，无需打开编辑表单往返
+        form.on('switch(labelAutoReadSwitch)', function (obj) {
+            var id = $(obj.elem).data('id');
+            var on = obj.elem.checked ? 1 : 0;
+            var label = labelCache.find(function (it) {
+                return String(it.id) === String(id);
+            });
+            requestJSON('/labels/' + encodeURIComponent(id), {
+                type: 'PUT',
+                contentType: 'application/json',
+                data: JSON.stringify({auto_read: on})
+            }).then(function () {
+                if (label) label.auto_read = on;
+                layer.msg(on ? '已开启自动已读' : '已关闭自动已读', {icon: 1});
+            }).catch(function (err) {
+                if (label) $(obj.elem).prop('checked', Number(label.auto_read) === 1);
+                form.render('checkbox', 'labelAdminForm');
+                layer.msg(err.message || '修改失败', {icon: 2});
+            });
+        });
 
         function editLabel(labelId) {
             var label = labelCache.find(function (item) {
@@ -1351,7 +1613,7 @@ body {
             aiJobLayerIndex = layer.open({
                 type: 1,
                 title: 'AI 确认候选并标记已读',
-                area: ['680px', '460px'],
+                area: layerArea(680, 460),
                 btn: ['⏹ 停止任务', '关闭面板'],
                 btnAlign: 'c',
                 btn1: function (index, layero) {
@@ -1438,7 +1700,7 @@ body {
             layer.open({
                 type: 1,
                 title: 'AI 打标与自动已读',
-                area: ['640px', '520px'],
+                area: layerArea(640, 520),
                 btn: ['开始执行', '取消'],
                 content:
                     '<div style="padding:18px 22px;font-size:13px;line-height:1.85;">'
@@ -1635,7 +1897,7 @@ body {
                 cleanupJobLayerIndex = layer.open({
                     type: 1,
                     title: '清理已读且未收藏文章的本地缓存',
-                    area: ['720px', '440px'],
+                    area: layerArea(720, 440),
                     content: '<pre id="cleanupJobStatus" style="margin:0;padding:16px;height:100%;box-sizing:border-box;white-space:pre-wrap;background:#1e1e1e;color:#d4d4d4;font-size:12px;line-height:1.7;overflow:auto;">任务已启动...</pre>',
                     end: function () {
                         if (cleanupJobTimer) {
@@ -1690,6 +1952,198 @@ body {
             }).catch(function (err) {
                 layer.close(loadingIndex);
                 layer.msg(err.message || '扫描缓存失败', {icon: 2});
+            });
+        });
+
+        var offlineJobTimer = null;
+        var offlineJobLayerIndex = null;
+
+        function renderOfflineJob(job) {
+            var p = job.progress || {};
+            var running = !!job.running;
+            var phaseNames = {
+                started: '准备启动',
+                scanning: '扫描已有缓存',
+                downloading: '下载并保存',
+                finished: '已完成'
+            };
+            var lines = [
+                '状态：' + (running ? '运行中' : (job.error ? '失败' : '已结束')),
+                '开始：' + (job.started_at || '-'),
+                '结束：' + (job.finished_at || '-'),
+                '阶段：' + (phaseNames[p.phase] || p.phase || '-')
+            ];
+            if (p.phase === 'scanning') {
+                lines.push('已扫描文章：' + (p.scanned || 0));
+                lines.push('本地已有 HTML：' + (p.existing || 0));
+                lines.push('待下载：' + (p.pending || 0));
+            }
+            if (p.total) {
+                lines.push('进度：' + (p.done || 0) + ' / ' + p.total);
+            }
+            if (p.downloaded !== undefined) {
+                lines.push('成功：' + (p.downloaded || 0)
+                    + '，跳过：' + (p.skipped || 0)
+                    + '，失败：' + (p.failed || 0));
+            }
+            if (p.current) {
+                lines.push('当前：' + p.current);
+            }
+            if (p.free_bytes !== undefined) {
+                lines.push('磁盘剩余：' + formatBytes(p.free_bytes));
+            }
+            if (job.stop_requested && running) {
+                lines.push('正在停止，等待当前文章处理完成…');
+            }
+            if (job.error) {
+                lines.push('错误：' + job.error);
+            }
+            if (job.result) {
+                var r = job.result;
+                lines.push('---- 结果 ----');
+                lines.push('范围内文章总数：' + (r.total_articles || 0));
+                lines.push('下载前本地已有：' + (r.existing_html_before || 0));
+                lines.push('本次计划下载：' + (r.planned || 0));
+                lines.push('已处理：' + (r.done || 0));
+                lines.push('成功保存：' + (r.downloaded || 0) + ' 篇，HTML ' + formatBytes(r.html_bytes || 0));
+                lines.push('跳过（已存在）：' + (r.skipped || 0) + '，失败：' + (r.failed || 0));
+                if (r.stop_reason) {
+                    lines.push('停止原因：' + r.stop_reason);
+                } else if (r.cancelled) {
+                    lines.push('已由用户手动停止');
+                }
+                lines.push('缓存目录：' + (r.context_dir || ''));
+                if (r.failed_samples && r.failed_samples.length) {
+                    lines.push('---- 失败示例（最多 30 条） ----');
+                    r.failed_samples.forEach(function (item) {
+                        lines.push('#' + item.id + ' [' + item.account + '] ' + item.title + '：' + item.reason);
+                    });
+                }
+            }
+            $('#offlineJobStatus').text(lines.join('\n'));
+            if (!running) {
+                $('#offlineJobStopBtn').prop('disabled', true).addClass('layui-btn-disabled');
+                if (offlineJobTimer) {
+                    clearInterval(offlineJobTimer);
+                    offlineJobTimer = null;
+                }
+            }
+        }
+
+        function pollOfflineJob() {
+            requestJSON('/offline-download/job').then(function (res) {
+                renderOfflineJob(res.data || {});
+            }).catch(function (err) {
+                $('#offlineJobStatus').text('查询任务状态失败：' + (err.message || err));
+            });
+        }
+
+        function openOfflineJobLayer(job) {
+            if (offlineJobLayerIndex !== null) {
+                layer.close(offlineJobLayerIndex);
+                offlineJobLayerIndex = null;
+            }
+            offlineJobLayerIndex = layer.open({
+                type: 1,
+                title: '离线下载全部文章',
+                area: layerArea(760, 500),
+                content: '<div style="display:flex;flex-direction:column;height:100%;box-sizing:border-box;">'
+                    + '<div style="padding:10px 12px 4px;text-align:right;">'
+                    + '<button type="button" class="layui-btn layui-btn-danger layui-btn-sm" id="offlineJobStopBtn">停止下载</button>'
+                    + '</div>'
+                    + '<pre id="offlineJobStatus" style="flex:1;margin:0;padding:12px 16px;box-sizing:border-box;white-space:pre-wrap;background:#1e1e1e;color:#d4d4d4;font-size:12px;line-height:1.7;overflow:auto;">任务已启动...</pre>'
+                    + '</div>',
+                end: function () {
+                    if (offlineJobTimer) {
+                        clearInterval(offlineJobTimer);
+                        offlineJobTimer = null;
+                    }
+                    offlineJobLayerIndex = null;
+                }
+            });
+            $('#offlineJobStopBtn').off('click').on('click', function () {
+                var $btn = $(this);
+                $btn.prop('disabled', true).addClass('layui-btn-disabled');
+                requestJSON('/offline-download/job/stop', {type: 'POST'}).then(function () {
+                    layer.msg('已发送停止请求');
+                }).catch(function (err) {
+                    layer.msg(err.message || '停止失败', {icon: 2});
+                    $btn.prop('disabled', false).removeClass('layui-btn-disabled');
+                });
+            });
+            renderOfflineJob(job || {});
+            if (offlineJobTimer) clearInterval(offlineJobTimer);
+            offlineJobTimer = setInterval(pollOfflineJob, 2000);
+            pollOfflineJob();
+        }
+
+        function startOfflineDownload() {
+            requestJSON('/offline-download/job', {
+                type: 'POST',
+                contentType: 'application/json',
+                data: JSON.stringify({confirmed: true})
+            }).then(function (res) {
+                openOfflineJobLayer(res.data || {});
+            }).catch(function (err) {
+                layer.msg(err.message || '离线下载任务启动失败', {icon: 2});
+            });
+        }
+
+        $('#offlineDownloadBtn').on('click', function () {
+            requestJSON('/offline-download/job').then(function (res) {
+                var job = res.data || {};
+                if (job.running) {
+                    openOfflineJobLayer(job);
+                    return;
+                }
+                var loadingIndex = layer.load(2, {shade: [0.2, '#000']});
+                requestJSON('/offline-download/preview').then(function (prevRes) {
+                    layer.close(loadingIndex);
+                    var d = prevRes.data || {};
+                    if (!Number(d.pending_articles || 0)) {
+                        layer.alert(
+                            '未读或收藏的文章均已有本地离线 HTML。<br>范围内文章数：' + escapeHtml(d.total_articles || 0)
+                            + '，已有缓存：' + escapeHtml(d.existing_html || 0)
+                            + '<br>缓存目录：' + escapeHtml(d.context_dir || ''),
+                            {title: '无需下载'}
+                        );
+                        return;
+                    }
+                    var html = [
+                        '<div style="line-height:1.9;font-size:13px;padding:4px 8px;">',
+                        '<div><b>下载范围：</b>未读或已收藏的文章，复用现有离线缓存模板（HTML + 本地图片）。</div>',
+                        '<div>缓存目录：' + escapeHtml(d.context_dir || '') + '</div>',
+                        '<div>范围内文章：<b>' + escapeHtml(d.total_articles || 0) + '</b> 篇，'
+                            + '本地已有 HTML：<b>' + escapeHtml(d.existing_html || 0) + '</b> 篇</div>',
+                        '<div style="color:#16a34a;">本地已有 HTML 的文章会自动跳过，不重复请求下载。</div>',
+                        '<div>本次待下载：<b>' + escapeHtml(d.pending_articles || 0) + '</b> 篇'
+                            + (Number(d.unsupported || 0)
+                                ? '（另有 ' + escapeHtml(d.unsupported) + ' 篇缺少发布时间无法命名）' : '') + '</div>',
+                        '<div>预计新增占用：<b>' + formatBytes(d.estimated_bytes || 0) + '</b>'
+                            + '（按每篇约 ' + formatBytes(d.estimated_bytes_per_article || 0) + ' 估算）</div>',
+                        '<div>磁盘剩余：<b>' + formatBytes(d.free_bytes || 0) + '</b></div>',
+                        '<div style="color:#b26a00;">下载过程会限速逐篇抓取，耗时较长；可随时点击「停止下载」，再次启动会自动跳过已下载文件。</div>',
+                        (Number(d.free_bytes || 0) < Number(d.estimated_bytes || 0)
+                            ? '<div style="color:#c00;">磁盘剩余空间小于预计占用，任务会在剩余不足 '
+                              + formatBytes(d.min_free_bytes || 0) + ' 时自动停止；建议先备份或清理磁盘。</div>'
+                            : ''),
+                        '</div>'
+                    ].join('');
+                    layer.confirm(html, {
+                        title: '确认离线下载全部文章',
+                        icon: 3,
+                        area: ['660px', 'auto'],
+                        btn: ['开始下载', '取消']
+                    }, function (confirmIndex) {
+                        layer.close(confirmIndex);
+                        startOfflineDownload();
+                    });
+                }).catch(function (err) {
+                    layer.close(loadingIndex);
+                    layer.msg(err.message || '扫描待下载文章失败', {icon: 2});
+                });
+            }).catch(function () {
+                layer.msg('查询任务状态失败', {icon: 2});
             });
         });
 

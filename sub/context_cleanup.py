@@ -13,13 +13,14 @@ from pathlib import Path
 from typing import Any, Callable
 
 from sub.db import mysql
+from weread_crawler.config import DATA_DIR
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONTEXT_DIR = Path.home() / ".wechat_crawler" / "context"
 CONTEXT_DIR = Path(
     os.environ.get("WEREAD_CONTEXT_DIR") or str(DEFAULT_CONTEXT_DIR)
 ).expanduser()
-AUDIT_ROOT = PROJECT_ROOT / "data" / "context_cleanup"
+AUDIT_ROOT = DATA_DIR / "context_cleanup"
 TRASH_ROOT = Path.home() / ".Trash"
 
 CLEANUP_FIELDS = [

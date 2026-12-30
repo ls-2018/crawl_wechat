@@ -1,0 +1,1608 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8"/>
+    <title>公众号</title>
+    <meta name="renderer" content="webkit"/>
+    <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1"/>
+    <meta name="viewport" content="width=device-width, initial-scale=1"/>
+    <link href="static/css/layui.css" rel="stylesheet"/>
+    <link rel="icon" sizes="any" href="/static/favicon.ico">
+    <!-- SocketIO客户端库 -->
+    <!--    <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.6.0/socket.io.min.js"></script>-->
+    <script src="static/socket.io.min.js"></script>
+</head>
+<body>
+
+<style>
+    .group {
+        float: left;
+        margin-right: 12px;
+    }
+
+    .layui-form-checkbox[lay-skin=primary] > div {
+        color: red;
+    }
+
+    .label-filter-group {
+        min-width: 220px;
+    }
+
+    .label-tag {
+        display: inline-block;
+        margin: 2px 4px 2px 0;
+        padding: 1px 8px;
+        border-radius: 10px;
+        color: #fff;
+        font-size: 12px;
+        line-height: 20px;
+        cursor: pointer;
+        max-width: 150px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        vertical-align: middle;
+    }
+
+    .label-tag:hover {
+        opacity: .86;
+    }
+
+    .article-label-cell {
+        max-width: 230px;
+    }
+
+    .label-add-btn {
+        display: inline-block;
+        margin: 2px 0;
+        padding: 0 7px;
+        border: 1px dashed #c2c2c2;
+        border-radius: 10px;
+        color: #666;
+        font-size: 12px;
+        line-height: 18px;
+        cursor: pointer;
+    }
+
+    .label-add-btn:hover {
+        border-color: #1e9fff;
+        color: #1e9fff;
+    }
+
+    .label-manager-panel {
+        padding: 14px 16px 20px;
+    }
+
+    .label-admin-row td {
+        vertical-align: middle;
+    }
+
+    .label-color-dot {
+        display: inline-block;
+        width: 12px;
+        height: 12px;
+        border-radius: 50%;
+        margin-right: 6px;
+        vertical-align: -1px;
+    }
+
+    .label-form-grid .layui-form-item {
+        margin-bottom: 10px;
+        clear: both;
+    }
+
+    .article-label-modal {
+        padding: 16px 18px;
+    }
+
+    .article-current-tags {
+        min-height: 38px;
+        padding: 8px;
+        border: 1px solid #e6e6e6;
+        border-radius: 4px;
+        margin-bottom: 14px;
+    }
+
+    .article-current-tags .label-tag {
+        padding-right: 4px;
+    }
+
+    .ai-decision-box {
+        margin: -4px 0 12px;
+        padding: 9px 11px;
+        border-left: 3px solid #1e9fff;
+        background: #f4f9ff;
+        border-radius: 3px;
+        color: #444;
+        font-size: 12px;
+        line-height: 1.7;
+    }
+
+    .ai-decision-box .ai-title {
+        font-weight: 600;
+        color: #1f6fb2;
+        margin-right: 6px;
+    }
+
+    .ai-decision-box .ai-reason {
+        color: #666;
+    }
+
+    .label-remove-x {
+        display: inline-block;
+        margin-left: 6px;
+        width: 16px;
+        height: 16px;
+        border-radius: 50%;
+        background: rgba(255, 255, 255, .28);
+        text-align: center;
+        line-height: 16px;
+        font-style: normal;
+    }
+
+    .article-label-actions {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        flex-wrap: wrap;
+    }
+
+    .article-label-actions select,
+    .article-label-actions input {
+        height: 34px;
+        border: 1px solid #d2d2d2;
+        border-radius: 2px;
+        padding: 0 10px;
+        min-width: 180px;
+    }
+</style>
+
+<div class="layui-layout layui-layout-admin">
+    <div class="layui-main">
+        <ul class="layui-nav">
+            <div class="layui-form" action="">
+                <div class="layui-form-item">
+                    <input type="checkbox" name="account-display" title=公众号 lay-filter="account-display">
+                    <div class="layui-input-block" style="display: none" id="account-display">
+                        {% for k in user %}
+                        <input type="checkbox" name="account" title="{{ k }}" lay-filter="demo-checkbox-filter"
+                               value="{{ k }}">
+                        {% endfor %}
+                    </div>
+                </div>
+                <div class="layui-form-item">
+                    <div class=" group">
+                        <label class="layui-form-label">阅读状态</label>
+                        <div class="layui-input-block">
+                            <input type="radio" name="read" title="Y" lay-filter="read-radio-filter" value="Y">
+                            <input type="radio" name="read" title="N" lay-filter="read-radio-filter" value="N" checked>
+                            <input type="radio" name="read" title="ALL" lay-filter="read-radio-filter" value="ALL">
+                        </div>
+                    </div>
+                    <div class="group">
+                        <label class="layui-form-label">收藏</label>
+                        <div class="layui-input-block">
+                            <input type="radio" name="fav" title="Y" lay-filter="fav-radio-filter" value="Y">
+                            <input type="radio" name="fav" title="N" lay-filter="fav-radio-filter" value="N" checked>
+                            <input type="radio" name="fav" title="ALL" lay-filter="fav-radio-filter" value="ALL">
+                        </div>
+                    </div>
+
+                    <div class="group label-filter-group">
+                        <label class="layui-form-label">标签</label>
+                        <div class="layui-input-block">
+                            <select id="labelFilter" name="label_id" lay-filter="label-filter">
+                                <option value="">全部标签</option>
+                                <option value="none">未打标签</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="group">
+                        <div class="layui-inline">
+                            <label for="demoReload"></label>
+                            <input class="layui-input" name="id" id="demoReload" autocomplete="on">
+                        </div>
+                        <button class="layui-btn" data-type="reload" id="search">搜索</button>
+                        <button type="button" class="layui-btn layui-btn-primary" id="manageLabels">标签管理</button>
+                        <button type="button" class="layui-btn layui-btn-normal" id="aiCandidateReadBtn">AI 打标 / 自动已读</button>
+                        <button type="button" class="layui-btn layui-btn-warm" id="cleanReadContextBtn">清理已读缓存</button>
+                    </div>
+                </div>
+
+            </div>
+        </ul>
+
+        <script type="text/html" id="barDemo">
+            <a class="layui-btn layui-btn-xs" lay-event="edit">->已读</a>
+            <a class="layui-btn layui-btn-danger layui-btn-xs" lay-event="del">->未读</a>
+        </script>
+        <table class="layui-hide" id="test" lay-filter="test"></table>
+
+        <script type="text/html" id="labelManagerTemplate">
+        <div class="label-manager-panel">
+            <form class="layui-form label-form-grid" onsubmit="return false;">
+                <input type="hidden" id="labelFormId">
+                <div class="layui-row layui-col-space12">
+                    <div class="layui-col-md5">
+                        <label class="layui-form-label">名称</label>
+                        <div class="layui-input-block">
+                            <input type="text" id="labelName" class="layui-input" maxlength="64" placeholder="例如：PostgreSQL">
+                        </div>
+                    </div>
+                    <div class="layui-col-md3">
+                        <label class="layui-form-label">颜色</label>
+                        <div class="layui-input-block">
+                            <input type="color" id="labelColor" value="#1E9FFF" class="layui-input" style="height:38px;padding:2px 6px;">
+                        </div>
+                    </div>
+                    <div class="layui-col-md2">
+                        <label class="layui-form-label">排序</label>
+                        <div class="layui-input-block">
+                            <input type="number" id="labelSort" value="100" class="layui-input">
+                        </div>
+                    </div>
+                    <div class="layui-col-md2">
+                        <label class="layui-form-label">自动已读</label>
+                        <div class="layui-input-block" style="line-height:38px;">
+                            <input type="checkbox" id="labelAutoRead" lay-skin="switch" lay-text="是|否">
+                        </div>
+                    </div>
+                </div>
+                <div class="layui-form-item">
+                    <label class="layui-form-label">说明</label>
+                    <div class="layui-input-block">
+                        <input type="text" id="labelDescription" class="layui-input" maxlength="512" placeholder="标签用途、自动已读口径等">
+                    </div>
+                </div>
+                <div class="layui-row layui-col-space12">
+                    <div class="layui-col-md4">
+                        <label class="layui-form-label">标题词</label>
+                        <div class="layui-input-block">
+                            <textarea id="labelTitleKeywords" class="layui-textarea" rows="3" placeholder="逗号、顿号或换行分隔"></textarea>
+                        </div>
+                    </div>
+                    <div class="layui-col-md4">
+                        <label class="layui-form-label">正文词</label>
+                        <div class="layui-input-block">
+                            <textarea id="labelBodyKeywords" class="layui-textarea" rows="3" placeholder="逗号、顿号或换行分隔"></textarea>
+                        </div>
+                    </div>
+                    <div class="layui-col-md4">
+                        <label class="layui-form-label">正则</label>
+                        <div class="layui-input-block">
+                            <textarea id="labelRegexPatterns" class="layui-textarea" rows="3" placeholder="每行一个 Python 正则，例如 \\bJava\\b"></textarea>
+                        </div>
+                    </div>
+                </div>
+                <div class="layui-form-item" style="margin-top:10px;">
+                    <div class="layui-input-block">
+                        <button type="button" class="layui-btn" id="saveLabelBtn">保存标签</button>
+                        <button type="button" class="layui-btn layui-btn-primary" id="resetLabelFormBtn">新增/清空</button>
+                        <span style="color:#999;font-size:12px;">保存后对新识别/重算生效；已有文章可在文章行内改标。</span>
+                    </div>
+                </div>
+            </form>
+
+            <table class="layui-table" id="labelAdminTable">
+                <thead>
+                <tr>
+                    <th width="70">ID</th>
+                    <th width="170">名称</th>
+                    <th width="80">文章数</th>
+                    <th width="90">自动已读</th>
+                    <th>匹配配置/说明</th>
+                    <th width="150">操作</th>
+                </tr>
+                </thead>
+                <tbody id="labelAdminBody"></tbody>
+            </table>
+        </div>
+        </script>
+    </div>
+</div>
+
+<script type="text/html" id="toolbarDemo">
+    <button class="layui-btn layui-btn-sm" lay-event="toRead">标记为已读<span class="layui-badge" id="toRead">0</span>
+    </button>
+    <button class="layui-btn layui-btn-sm" lay-event="toNotRead">标记为未读<span class="layui-badge"
+                                                                                 id="toNotRead">0</span></button>
+
+    <button class="layui-btn layui-btn-sm" lay-event="multiOpen">批量打开<span class="layui-badge"
+                                                                               id="multiOpen">0</span></button>
+
+    <button class="layui-btn layui-btn-sm" lay-event="multiFav">批量收藏<span class="layui-badge" id="multiFav">0</span>
+    </button>
+    <button class="layui-btn layui-btn-sm" lay-event="multiUnFav">批量取消收藏<span class="layui-badge" id="multiUnFav">0</span>
+    </button>
+    <button class="layui-btn layui-btn-sm" lay-event="multiUnFavAndRead">批量取消收藏并已读<span class="layui-badge"
+                                                                                                 id="multiUnFavAndRead">0</span>
+    </button>
+    <button class="layui-btn layui-btn-sm">选中<span class="layui-badge" id="check">0</span></button>
+</script>
+<script src="static/layui.js"></script>
+<script>
+    var wheres = {
+        account: "[]",
+        fav: 'N',
+        read: 'N',
+        search: '',
+        label_id: ''
+    }
+    var labelCache = [];
+    var labelLayerIndex = null;
+    var articleLabelLayerIndex = null;
+
+    function escapeHtml(value) {
+        return String(value == null ? '' : value)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    function labelTagHtml(label, removable) {
+        if (!label || !label.label_id && !label.id) return '';
+        var id = label.label_id || label.id;
+        var name = label.name || '';
+        var color = label.color || '#1E9FFF';
+        var title = label.reason ? (label.source === 'manual' ? '手工标签' : label.reason) : name;
+        var close = removable ? '<i class="label-remove-x" title="移除">×</i>' : '';
+        var cls = removable ? 'js-remove-article-label' : 'js-filter-label';
+        var eventAttr = removable ? '' : ' lay-event="filterLabel-' + escapeHtml(id) + '"';
+        return '<span class="label-tag ' + cls + '" data-label-id="' + escapeHtml(id) + '" '
+            + 'data-article-id="' + escapeHtml(label.article_id || '') + '"' + eventAttr + ' '
+            + 'title="' + escapeHtml(title) + '" style="background:' + escapeHtml(color) + ';">'
+            + escapeHtml(name) + close + '</span>';
+    }
+
+    function articleLabelsCell(d) {
+        var tags = (d.labels || []).map(function (label) {
+            label.article_id = d.id;
+            return labelTagHtml(label, false);
+        }).join('');
+        return '<div class="article-label-cell">' + tags
+            + '<span class="label-add-btn js-edit-article-labels" lay-event="editArticleLabels" data-id="'
+            + escapeHtml(d.id) + '">+ 标签</span>'
+            + '</div>';
+    }
+
+    function initLazyLoad() {
+        const imgs = document.querySelectorAll('img.lazy-img');
+        const io = new IntersectionObserver(entries => {
+            entries.forEach(entry => {
+                if (entry.isIntersecting) {
+                    const img = entry.target;
+                    img.src = img.dataset.src; // 替换真实图片
+                    img.classList.remove('lazy-img');
+                    io.unobserve(img);
+                }
+            });
+        });
+        imgs.forEach(img => io.observe(img));
+    }
+
+    layui.use(['table', 'layer', 'form',], function () {
+        var table = layui.table;
+        var form = layui.form;
+        var dropdown = layui.dropdown;
+        var layer = layui.layer;
+        var $ = layui.$;
+        // 创建渲染实例
+        table.render({
+            elem: '#test',
+            url: 'http://{{addr}}:{{port}}/data',
+            where: wheres,
+            toolbar: '#toolbarDemo',
+            // {#cellMinWidth: 80,#}
+            // {#totalRow: true, // 开启合计行#}
+            cols: [
+                [
+                    {type: 'checkbox', fixed: 'left'},
+                    // {field: 'fakeid', title: '_', sort: true, width: 5,},
+                    {field: 'num', title: '序号', width: 60,},
+                    {field: 'account_name', title: '公众号', sort: true, width: 180,},
+                    {field: 'author_name', title: '作者', width: 140,},
+                    {
+                        field: 'labels',
+                        title: '标签',
+                        width: 235,
+                        templet: articleLabelsCell
+                    },
+                    {
+                        field: 'create_time',
+                        title: '创建时间',
+                        width: 200,
+                        sort: true,
+                        totalRow: true,
+                        templet: function (d) {
+                            var val = d.create_time;
+                            if (val == null) return '';
+                            // 兼容 datetime 字符串（"YYYY-MM-DD HH:MM:SS"）与 unix 时间戳
+                            var date = (typeof val === 'number')
+                                ? new Date(val * 1000)
+                                : new Date(String(val).replace(' ', 'T'));
+                            var year = date.getFullYear();
+                            var mon = date.getMonth() + 1;
+                            var day = date.getDate();
+                            var hour = date.getHours();
+                            var min = date.getMinutes();
+                            var sec = date.getSeconds();
+                            mon = parseInt(mon) < 10 ? "0" + mon : mon;
+                            day = parseInt(day) < 10 ? "0" + day : day;
+                            hour = parseInt(hour) < 10 ? "0" + hour : hour;
+                            min = parseInt(min) < 10 ? "0" + min : min;
+                            sec = parseInt(sec) < 10 ? "0" + sec : sec;
+                            return year + "-" + mon + "-" + day + " " + hour + ":" + min + ":" + sec;
+                        }
+                    },
+                    {
+                        field: 'title',
+                        title: '标题',
+                        sort: true,
+                        templet:
+                            function (d) {
+                                return `<a href="${d.link}" target="_blank" style='color:blue'>
+                                          <img referrerPolicy="no-referrer" class="lazy-img" type="image" data-src="${d.cover}" style="width:50px;height:20px">
+                                          ${d.title}
+                                      </a>`
+                            }
+                    },
+                    {
+                        field: 'link',
+                        title: '链接',
+                        width: 1,
+                    },
+                    {
+                        field: 'favorite',
+                        title: '收藏',
+                        width: 80,
+                        templet: function (d) {
+                            if (d.favorite === 0) {
+                                return `<input type="checkbox" name="favorite" value=${d.favorite} db_id=${d.id}  lay-skin="switch" lay-filter="fav-status">   </input>`
+                            }
+                            return `<input type="checkbox" name="favorite" value=${d.favorite} db_id=${d.id}  lay-skin="switch" lay-filter="fav-status" checked>   </input>`
+                        }
+                    },
+                    {
+                        field: 'read_status',
+                        title: '已读',
+                        width: 80,
+                        templet: function (d) {
+                            if (d.read_status === 0) {
+                                return `<input type="checkbox" name="read_status" value=${d.read_status} db_id=${d.id}  lay-skin="switch" lay-filter="read-status">   </input>`
+                            }
+                            return `<input type="checkbox" name="read_status" value=${d.read_status} db_id=${d.id}  lay-skin="switch" lay-filter="read-status" checked>   </input>`
+                        }
+                    },
+                ],
+            ],
+            limits: [20, 25, 40, 80, 200, 300, 500, 10000, 10000000],
+            limit: 25,
+            id: "testReload",
+            page: true,
+            request: {
+                pageName: 'page',
+                limitName: 'limit'
+            },
+            response: {
+                statusCode: 200 //重新规定成功的状态码为 200，table 组件默认为 0
+            },
+            parseData: function (res) { //将原始数据解析成 table 组件所规定的数据
+                return {
+                    "code": res.status, //解析接口状态
+                    "msg": res.message, //解析提示文本
+                    "count": res.total, //解析数据长度
+                    "data": res.rows.item //解析数据列表
+                };
+            },
+            done: function (res) {
+                $('td').css({'cursor': 'pointer'}); //设置成指针放在表格上换成手指
+                $('table').width('100%');
+                for (var i = 0; i < res.data.length; i++) {
+                    if (res.data[i].id === "${dsBoard.id}") {
+                        $(".layui-table tbody tr").eq(i).attr({"style": "background:#5FB878;color:#FFFFFF"});
+                    }
+                }
+                ;
+                initLazyLoad();
+            },
+            error: function (res, msg) {
+                console.log(res, msg);
+            },
+        });
+
+        function limitConcurrency(items, limit, worker) {
+            return new Promise((resolve) => {
+                let index = 0;
+                let running = 0;
+
+                function runNext() {
+                    if (index === items.length && running === 0) {
+                        resolve();
+                        return;
+                    }
+
+                    while (running < limit && index < items.length) {
+                        const item = items[index++];
+                        running++;
+
+                        worker(item)
+                            .always(() => {  // ← 关键修复点
+                                running--;
+                                runNext();
+                            });
+                    }
+                }
+
+                runNext();
+            });
+        }
+
+
+        // 工具栏事件
+        table.on('toolbar(test)', function (obj) {
+            var id = obj.config.id;
+            var data = table.checkStatus(id).data;
+            var over = 0;
+            switch (obj.event) {
+                case 'multiFav':
+                    limitConcurrency(data, 10, (pre) => {
+                        return $.ajax({
+                            url: `/fav-status/up/` + pre.id,
+                            type: "post"
+                        }).then(() => {
+                            over++;
+                            $("#toRead").text(data.length - over)
+                        });
+                    }).then(() => {
+                        if (data.length - over === 0) {
+                            $('#search').click()
+                        }
+                    });
+                    break;
+                case 'multiUnFav':
+                    limitConcurrency(data, 10, (pre) => {
+                        return $.ajax({
+                            url: `/fav-status/down/` + pre.id,
+                            type: "post"
+                        }).then(() => {
+                            over++;
+                            $("#toRead").text(data.length - over)
+                        });
+                    }).then(() => {
+                        if (data.length - over === 0) {
+                            $('#search').click()
+                        }
+                    });
+                    break;
+                case 'multiUnFavAndRead':
+                    limitConcurrency(data, 10, (pre) => {
+                        return $.ajax({
+                            url: `/fav-status/down/` + pre.id,
+                            type: "post"
+                        }).then(() => {
+                            over++;
+                            $("#toRead").text(data.length - over)
+                        });
+                    }).then(() => {
+                        if (data.length - over === 0) {
+                            $('#search').click()
+                        }
+                    });
+
+                    limitConcurrency(data, 10, (pre) => {
+                        return $.ajax({
+                            url: `/read-status/up/` + pre.id,
+                            type: "post"
+                        }).then(() => {
+                            over++;
+                            $("#toRead").text(data.length - over)
+                        });
+                    }).then(() => {
+                        if (data.length - over === 0) {
+                            $('#search').click()
+                        }
+                    });
+                    break;
+                case 'toRead':
+                    limitConcurrency(data, 10, (pre) => {
+                        return $.ajax({
+                            url: `/read-status/up/` + pre.id,
+                            type: "post"
+                        }).then(() => {
+                            over++;
+                            $("#toRead").text(data.length - over)
+                        });
+                    }).then(() => {
+                        if (data.length - over === 0) {
+                            $('#search').click()
+                        }
+                    });
+                    break;
+                case 'toNotRead':
+                    limitConcurrency(data, 10, (pre) => {
+                        return $.ajax({
+                            url: `/read-status/down/` + pre.id,
+                            type: "post"
+                        }).then(() => {
+                            over++;
+                            $("#toRead").text(data.length - over)
+                        });
+                    }).then(() => {
+                        if (data.length - over === 0) {
+                            $('#search').click()
+                        }
+                    });
+                    break;
+                case 'multiOpen':
+                    data.forEach((pre) => {
+                        window.open(pre.link, '_blank')
+                    })
+                    break;
+            }
+        });
+
+
+        function requestJSON(url, options) {
+            return new Promise(function (resolve, reject) {
+                $.ajax(Object.assign({url: url, dataType: 'json'}, options || {})).then(function (res) {
+                    if (res && typeof res.status !== 'undefined' && res.status !== 200) {
+                        reject(new Error(res.message || '请求失败'));
+                        return;
+                    }
+                    resolve(res);
+                }, function (xhr) {
+                    var msg = '网络或服务异常，请确认本地服务已重启';
+                    if (xhr.responseJSON && xhr.responseJSON.message) {
+                        msg = xhr.responseJSON.message;
+                    } else if (xhr.responseText) {
+                        try {
+                            msg = JSON.parse(xhr.responseText).message || msg;
+                        } catch (e) {
+                        }
+                    }
+                    reject(new Error(msg));
+                });
+            });
+        }
+
+        function reloadTable() {
+            table.reload('testReload', {where: wheres});
+        }
+
+        table.on('tool(test)', function (obj) {
+            var eventName = String(obj.event || '');
+            if (eventName === 'editArticleLabels') {
+                openArticleLabels(obj.data.id);
+                return;
+            }
+            var filterPrefix = 'filterLabel-';
+            if (eventName.indexOf(filterPrefix) === 0) {
+                var labelId = eventName.slice(filterPrefix.length);
+                $('#labelFilter').val(labelId);
+                wheres.label_id = labelId;
+                form.render('select');
+                table.reload('testReload', {page: {curr: 1}, where: wheres});
+            }
+        });
+
+        function loadLabelOptions(selectedId) {
+            return requestJSON('/labels?with_counts=1').then(function (res) {
+                labelCache = res.data || [];
+                var current = selectedId == null ? ($('#labelFilter').val() || wheres.label_id || '') : String(selectedId);
+                if (current && current !== 'none' && !labelCache.some(function (l) {
+                    return String(l.id) === String(current);
+                })) {
+                    current = '';
+                }
+                var html = '<option value="">全部标签</option><option value="none">未打标签</option>';
+                labelCache.forEach(function (label) {
+                    var count = Number(label.article_count || 0);
+                    html += '<option value="' + escapeHtml(label.id) + '">'
+                        + escapeHtml(label.name) + '（' + count + '）</option>';
+                });
+                $('#labelFilter').html(html).val(current);
+                wheres.label_id = current;
+                form.render('select');
+                return labelCache;
+            }).catch(function (err) {
+                console.warn('加载标签失败', err);
+            });
+        }
+
+        function resetLabelForm() {
+            $('#labelFormId').val('');
+            $('#labelName').val('');
+            $('#labelColor').val('#1E9FFF');
+            $('#labelSort').val(100);
+            $('#labelDescription').val('');
+            $('#labelTitleKeywords').val('');
+            $('#labelBodyKeywords').val('');
+            $('#labelRegexPatterns').val('');
+            $('#labelAutoRead').prop('checked', false);
+            form.render('checkbox');
+        }
+
+        function renderAdminLabels(labels) {
+            var rows = (labels || []).map(function (label) {
+                var details = [];
+                if (label.description) details.push(escapeHtml(label.description));
+                if (label.title_keywords) details.push('<b>标题词：</b>' + escapeHtml(label.title_keywords));
+                if (label.body_keywords) details.push('<b>正文词：</b>' + escapeHtml(label.body_keywords));
+                if (label.regex_patterns) details.push('<b>正则：</b>' + escapeHtml(label.regex_patterns));
+                if (!details.length) details.push('<span style="color:#999;">仅手工打标</span>');
+                return '<tr class="label-admin-row">'
+                    + '<td>' + escapeHtml(label.id) + (label.is_system ? ' <span class="layui-badge layui-bg-gray">内置</span>' : '') + '</td>'
+                    + '<td><span class="label-color-dot" style="background:' + escapeHtml(label.color || '#1E9FFF') + '"></span>'
+                    + '<b>' + escapeHtml(label.name) + '</b><br><span style="color:#999;font-size:12px;">' + escapeHtml(label.code || '') + '</span></td>'
+                    + '<td>' + escapeHtml(label.article_count || 0) + '</td>'
+                    + '<td>' + (Number(label.auto_read) === 1 ? '<span class="layui-badge">自动已读</span>' : '否') + '</td>'
+                    + '<td style="font-size:12px;line-height:1.7;">' + details.join('<br>') + '</td>'
+                    + '<td><button type="button" class="layui-btn layui-btn-xs js-edit-label" data-id="' + escapeHtml(label.id) + '">编辑</button>'
+                    + '<button type="button" class="layui-btn layui-btn-danger layui-btn-xs js-delete-label" data-id="' + escapeHtml(label.id) + '">删除</button></td>'
+                    + '</tr>';
+            }).join('');
+            $('#labelAdminBody').html(rows || '<tr><td colspan="6" style="text-align:center;color:#999;">暂无标签</td></tr>');
+        }
+
+        function loadAdminLabels() {
+            return requestJSON('/labels?with_counts=1').then(function (res) {
+                labelCache = res.data || [];
+                renderAdminLabels(labelCache);
+            });
+        }
+
+        function editLabel(labelId) {
+            var label = labelCache.find(function (item) {
+                return String(item.id) === String(labelId);
+            });
+            if (!label) return;
+            $('#labelFormId').val(label.id);
+            $('#labelName').val(label.name || '');
+            $('#labelColor').val(label.color || '#1E9FFF');
+            $('#labelSort').val(label.sort_order == null ? 100 : label.sort_order);
+            $('#labelDescription').val(label.description || '');
+            $('#labelTitleKeywords').val(label.title_keywords || '');
+            $('#labelBodyKeywords').val(label.body_keywords || '');
+            $('#labelRegexPatterns').val(label.regex_patterns || '');
+            $('#labelAutoRead').prop('checked', Number(label.auto_read) === 1);
+            form.render('checkbox');
+        }
+
+        function saveLabel() {
+            var id = $('#labelFormId').val();
+            var payload = {
+                name: $.trim($('#labelName').val()),
+                color: $('#labelColor').val(),
+                sort_order: Number($('#labelSort').val() || 100),
+                description: $('#labelDescription').val(),
+                title_keywords: $('#labelTitleKeywords').val(),
+                body_keywords: $('#labelBodyKeywords').val(),
+                regex_patterns: $('#labelRegexPatterns').val(),
+                auto_read: $('#labelAutoRead').is(':checked') ? 1 : 0
+            };
+            if (!payload.name) {
+                layer.msg('标签名称不能为空', {icon: 2});
+                return;
+            }
+            var url = id ? ('/labels/' + encodeURIComponent(id)) : '/labels';
+            var method = id ? 'PUT' : 'POST';
+            requestJSON(url, {
+                type: method,
+                contentType: 'application/json',
+                data: JSON.stringify(payload)
+            }).then(function () {
+                layer.msg(id ? '标签已更新' : '标签已创建', {icon: 1});
+                resetLabelForm();
+                return loadAdminLabels();
+            }).then(function () {
+                return loadLabelOptions();
+            }).then(function () {
+                reloadTable();
+            }).catch(function (err) {
+                layer.msg(err.message || '保存失败', {icon: 2});
+            });
+        }
+
+        function deleteLabel(labelId) {
+            var label = labelCache.find(function (item) {
+                return String(item.id) === String(labelId);
+            });
+            var name = label ? label.name : labelId;
+            layer.confirm('确定删除标签「' + name + '」吗？该标签会从所有文章移除，手工移除记录也会删除。', {
+                title: '删除标签',
+                icon: 3
+            }, function (confirmIndex) {
+                requestJSON('/labels/' + encodeURIComponent(labelId), {type: 'DELETE'}).then(function () {
+                    layer.close(confirmIndex);
+                    layer.msg('标签已删除', {icon: 1});
+                    if (String($('#labelFormId').val()) === String(labelId)) resetLabelForm();
+                    return loadAdminLabels();
+                }).then(function () {
+                    return loadLabelOptions();
+                }).then(function () {
+                    reloadTable();
+                }).catch(function (err) {
+                    layer.msg(err.message || '删除失败', {icon: 2});
+                });
+            });
+        }
+
+        function aiDecisionHtml(decision) {
+            if (!decision) {
+                return '';
+            }
+            var statusText = {
+                llm_ok: 'AI 已返回，待合并',
+                llm_confirmed: 'AI 已确认',
+                fallback_llm_failed: 'AI 失败，规则兜底',
+                fallback_invalid_codes: 'AI 标签无效，规则兜底',
+                fallback_low_confidence: 'AI 置信度不足，规则兜底',
+                pending_llm: '等待 AI 确认'
+            }[decision.status] || decision.status || 'AI 决策';
+            var confidence = decision.confidence === undefined || decision.confidence === null
+                ? '' : '；置信度 ' + escapeHtml(Number(decision.confidence).toFixed(2));
+            var model = decision.model ? '；模型 ' + escapeHtml(decision.model) : '';
+            var topic = decision.topic ? '<div><span class="ai-title">主题</span>' + escapeHtml(decision.topic) + '</div>' : '';
+            var reason = decision.reason ? '<div class="ai-reason"><span class="ai-title">理由</span>' + escapeHtml(decision.reason) + '</div>' : '';
+            var error = decision.error ? '<div class="ai-reason" style="color:#c00;">' + escapeHtml(decision.error) + '</div>' : '';
+            return '<div class="ai-decision-box"><div><span class="ai-title">' + escapeHtml(statusText)
+                + '</span>' + confidence + model + '</div>' + topic + reason + error + '</div>';
+        }
+
+        function articleModalHtml(articleId, labels, decision) {
+            var current = (labels || []).length
+                ? labels.map(function (label) {
+                    label.article_id = articleId;
+                    return labelTagHtml(label, true);
+                }).join('')
+                : '<span style="color:#999;">暂无标签，可在下方添加或重新识别。</span>';
+            var options = labelCache.map(function (label) {
+                return '<option value="' + escapeHtml(label.id) + '">' + escapeHtml(label.name) + '</option>';
+            }).join('');
+            return '<div class="article-label-modal" id="articleLabelModal" data-article-id="' + escapeHtml(articleId) + '">'
+                + aiDecisionHtml(decision)
+                + '<div class="article-current-tags">' + current + '</div>'
+                + '<div class="article-label-actions">'
+                + '<select id="articleLabelSelect">' + options + '</select>'
+                + '<button type="button" class="layui-btn layui-btn-sm" id="addExistingArticleLabel">添加已有标签</button>'
+                + '<input id="newArticleLabelName" maxlength="64" placeholder="或输入新标签名称">'
+                + '<button type="button" class="layui-btn layui-btn-sm layui-btn-normal" id="createNewArticleLabel">新建并添加</button>'
+                + '<button type="button" class="layui-btn layui-btn-sm layui-btn-primary" id="reclassifyArticleLabels">重新自动识别</button>'
+                + '</div></div>';
+        }
+
+        function refreshArticleModal(articleId) {
+            return Promise.all([
+                requestJSON('/articles/' + encodeURIComponent(articleId) + '/labels'),
+                loadLabelOptions()
+            ]).then(function (results) {
+                var articleRes = results[0];
+                var html = articleModalHtml(articleId, articleRes.data || [], articleRes.decision);
+                var $modal = $('#articleLabelModal');
+                if ($modal.length) {
+                    $modal.replaceWith(html);
+                } else {
+                    articleLabelLayerIndex = layer.open({
+                        type: 1,
+                        title: '编辑文章标签 #' + articleId,
+                        area: ['620px', 'auto'],
+                        content: html
+                    });
+                }
+            });
+        }
+
+        function openArticleLabels(articleId) {
+            loadLabelOptions().then(function () {
+                return requestJSON('/articles/' + encodeURIComponent(articleId) + '/labels');
+            }).then(function (res) {
+                articleLabelLayerIndex = layer.open({
+                    type: 1,
+                    title: '编辑文章标签 #' + articleId,
+                    area: ['620px', 'auto'],
+                    content: articleModalHtml(articleId, res.data || [], res.decision)
+                });
+            }).catch(function (err) {
+                layer.msg(err.message || '打开标签失败', {icon: 2});
+            });
+        }
+
+        function addArticleLabel(articleId, payload) {
+            requestJSON('/articles/' + encodeURIComponent(articleId) + '/labels', {
+                type: 'POST',
+                contentType: 'application/json',
+                data: JSON.stringify(payload)
+            }).then(function (res) {
+                if ((res.data && res.data.marked_read_ids || []).length) {
+                    layer.msg('已添加；命中自动已读规则，文章已标记已读', {icon: 1});
+                } else {
+                    layer.msg('文章标签已更新', {icon: 1});
+                }
+                return loadLabelOptions();
+            }).then(function () {
+                reloadTable();
+                return refreshArticleModal(articleId);
+            }).catch(function (err) {
+                layer.msg(err.message || '添加标签失败', {icon: 2});
+            });
+        }
+
+        $('#manageLabels').on('click', function () {
+            labelLayerIndex = layer.open({
+                type: 1,
+                title: '标签管理：筛选、自动已读、关键词/正则、新增、修改、删除',
+                area: ['980px', '88%'],
+                content: $('#labelManagerTemplate').html(),
+                success: function () {
+                    resetLabelForm();
+                    loadAdminLabels();
+                }
+            });
+        });
+
+        $(document).on('click', '#saveLabelBtn', saveLabel);
+        $(document).on('click', '#resetLabelFormBtn', resetLabelForm);
+
+        $(document).on('click', '.js-edit-label', function () {
+            editLabel($(this).data('id'));
+        });
+        $(document).on('click', '.js-delete-label', function () {
+            deleteLabel($(this).data('id'));
+        });
+        $(document).on('click', '.js-remove-article-label', function (e) {
+            e.stopPropagation();
+            var articleId = $('#articleLabelModal').data('article-id') || $(this).data('article-id');
+            var labelId = $(this).data('label-id');
+            requestJSON('/articles/' + encodeURIComponent(articleId) + '/labels/' + encodeURIComponent(labelId), {
+                type: 'DELETE'
+            }).then(function () {
+                layer.msg('标签已移除；手工移除会在重算时保留', {icon: 1});
+                return loadLabelOptions();
+            }).then(function () {
+                reloadTable();
+                return refreshArticleModal(articleId);
+            }).catch(function (err) {
+                layer.msg(err.message || '移除失败', {icon: 2});
+            });
+        });
+        $(document).on('click', '#addExistingArticleLabel', function () {
+            var articleId = $('#articleLabelModal').data('article-id');
+            var labelId = $('#articleLabelSelect').val();
+            if (!labelId) {
+                layer.msg('请选择标签', {icon: 2});
+                return;
+            }
+            addArticleLabel(articleId, {label_id: Number(labelId)});
+        });
+        $(document).on('click', '#createNewArticleLabel', function () {
+            var articleId = $('#articleLabelModal').data('article-id');
+            var name = $.trim($('#newArticleLabelName').val());
+            if (!name) {
+                layer.msg('请输入新标签名称', {icon: 2});
+                return;
+            }
+            addArticleLabel(articleId, {name: name});
+        });
+        $(document).on('keydown', '#newArticleLabelName', function (e) {
+            if (e.keyCode === 13) $('#createNewArticleLabel').click();
+        });
+        $(document).on('click', '#reclassifyArticleLabels', function () {
+            var articleId = $('#articleLabelModal').data('article-id');
+            requestJSON('/labels/reclassify', {
+                type: 'POST',
+                contentType: 'application/json',
+                data: JSON.stringify({article_ids: [Number(articleId)], use_llm: true})
+            }).then(function (res) {
+                if ((res.data && res.data.marked_read_ids || []).length) {
+                    layer.msg('重新识别完成，命中自动已读规则', {icon: 1});
+                } else {
+                    layer.msg('重新识别完成', {icon: 1});
+                }
+                return loadLabelOptions();
+            }).then(function () {
+                reloadTable();
+                return refreshArticleModal(articleId);
+            }).catch(function (err) {
+                layer.msg(err.message || '重新识别失败', {icon: 2});
+            });
+        });
+
+        var aiJobTimer = null;
+        var aiJobLayerIndex = null;
+        var aiJobStopping = false;
+
+        function renderAiJobStatus(job) {
+            var p = job.progress || {};
+            var params = job.params || {};
+            var kindLabel = params.label_all_unlabeled
+                ? ('全量补标签（仅无标签文章' + (params.include_read ? '，含已读' : '，仅未读') + '）')
+                : 'AI 候选确认并自动已读';
+            var scanMode = params.scan_mode
+                || (p.only_unlabeled ? 'label_all_unlabeled' : (p.incremental ? 'incremental' : 'full'));
+            var scopeLine;
+            if (scanMode === 'label_all_unlabeled') {
+                scopeLine = '任务类型：全量 AI 补标签（只处理当前没有任何标签的文章）';
+            } else if (scanMode === 'incremental') {
+                scopeLine = '扫描范围：仅新增（水位之后，起始 ID ' + (p.watermark_start_id || 0) + '）';
+            } else {
+                scopeLine = '扫描范围：全部未读（规则候选预筛）';
+            }
+            var stateLabel = job.running ? '运行中' :
+                (job.error ? '失败' :
+                 (job.cancelled || (job.summary && job.summary.cancelled) ? '已停止（用户手动取消）' : '已完成'));
+            var lines = [
+                '状态：' + stateLabel,
+                '任务：' + kindLabel,
+                '开始：' + (job.started_at || '-'),
+                '结束：' + (job.finished_at || '-'),
+                '阶段：' + (p.phase || '-'),
+                scopeLine,
+                '模型：' + (p.model || (params.llm_config && params.llm_config.model) || '默认本地模型'),
+                '扫描文章：' + (p.scanned || 0) + (p.scan_total ? ' / ' + p.scan_total + ' 篇待处理' : ''),
+                '送 AI 文章：' + (p.llm_selected || 0)
+            ];
+            if (p.phase === 'llm' && p.batch_total) {
+                lines.push('当前 AI 分片：' + (p.batch_done || 0) + ' / ' + p.batch_total);
+            }
+            if (p.stop_requested) {
+                lines.push('⚠ 停止请求已发送，当前批次处理完后会退出...');
+            }
+            if (job.error) {
+                lines.push('错误：' + job.error);
+            }
+            if (job.summary) {
+                var s = job.summary;
+                var stats = s.llm_stats || {};
+                lines.push('---- 结果 ----');
+                lines.push('候选文章：' + (s.candidate_articles || 0));
+                lines.push('计划/实际标记已读：' + (s.read_will_mark || 0));
+                lines.push('AI 确认：' + (stats.confirmed || 0));
+                lines.push('规则兜底：' + (stats.fallback || 0));
+                lines.push('AI 失败：' + (stats.failed || 0));
+                lines.push('审计目录：' + (s.run_dir || ''));
+                lines.push('汇总文件：' + (s.summary_path || ''));
+                if (!s.only_unlabeled && s.watermark && s.watermark.saved) {
+                    lines.push('增量水位：已更新至文章 ID ' + s.watermark.last_id + '，下次可只扫新增');
+                } else if (!s.only_unlabeled && s.watermark && s.watermark.scan_exhausted === false) {
+                    lines.push('增量水位：本次为试点/被截断运行，水位未推进（完整跑完不限量任务才会更新）');
+                }
+            }
+            $('#aiJobStatus').text(lines.join('\n'));
+
+            // 同步停止按钮状态
+            var $btn = $('#aiJobStopBtn');
+            if ($btn.length) {
+                if (job.running) {
+                    $btn.removeAttr('disabled').show();
+                    if (aiJobStopping) {
+                        $btn.attr('disabled', 'disabled').text('停止请求中...');
+                    } else {
+                        $btn.text('⏹ 停止任务');
+                    }
+                } else {
+                    $btn.hide();
+                }
+            }
+        }
+
+        function stopAiCandidateJob() {
+            if (aiJobStopping) return;
+            aiJobStopping = true;
+            var $btn = $('#aiJobStopBtn');
+            $btn.attr('disabled', 'disabled').text('停止请求中...');
+            requestJSON('/labels/ai-candidate-job/stop', { type: 'POST', contentType: 'application/json', data: '{}' })
+                .then(function (res) {
+                    // 立即刷新一次状态，让面板显示"停止请求已发送"
+                    pollAiJob();
+                }).catch(function (err) {
+                    layer.msg(err.message || '停止请求失败', {icon: 2});
+                    aiJobStopping = false;
+                    $btn.removeAttr('disabled').text('⏹ 停止任务');
+                });
+        }
+
+        function pollAiJob() {
+            requestJSON('/labels/ai-candidate-job').then(function (res) {
+                var job = res.data || {};
+                renderAiJobStatus(job);
+                if (!job.running) {
+                    if (aiJobTimer) {
+                        clearInterval(aiJobTimer);
+                        aiJobTimer = null;
+                    }
+                    if (job.summary) {
+                        reloadTable();
+                        loadLabelOptions();
+                    }
+                }
+            }).catch(function (err) {
+                $('#aiJobStatus').text('查询任务状态失败：' + (err.message || err));
+            });
+        }
+
+        function openAiJobStatusLayer(job) {
+            if (aiJobLayerIndex !== null) {
+                layer.close(aiJobLayerIndex);
+            }
+            aiJobStopping = false;
+            aiJobLayerIndex = layer.open({
+                type: 1,
+                title: 'AI 确认候选并标记已读',
+                area: ['680px', '460px'],
+                btn: ['⏹ 停止任务', '关闭面板'],
+                btnAlign: 'c',
+                btn1: function (index, layero) {
+                    // 停止按钮
+                    if (aiJobStopping) return;
+                    stopAiCandidateJob();
+                    return false;  // 不关闭面板，继续轮询直到任务真正退出
+                },
+                btn2: function (index, layero) {
+                    layer.close(index);
+                },
+                content: '<pre id="aiJobStatus" style="margin:0;padding:16px 16px 0 16px;height:100%;box-sizing:border-box;white-space:pre-wrap;background:#1e1e1e;color:#d4d4d4;font-size:12px;line-height:1.7;overflow:auto;">任务已启动...</pre>',
+                success: function (layero, index) {
+                    // layui 默认的按钮样式偏灰，强行染红
+                    var $btns = layero.find('.layui-layer-btn .layui-layer-btn0');
+                    $btns.css('background-color', '#FF3B30')
+                         .css('border-color', '#FF3B30')
+                         .css('color', '#fff')
+                         .hover(
+                             function () { $(this).css('background-color', '#D70015'); },
+                             function () { $(this).css('background-color', '#FF3B30'); }
+                         );
+                },
+                end: function () {
+                    if (aiJobTimer) {
+                        clearInterval(aiJobTimer);
+                        aiJobTimer = null;
+                    }
+                    aiJobLayerIndex = null;
+                }
+            });
+            renderAiJobStatus(job || {});
+            // 根据运行状态决定是否显示停止按钮
+            setTimeout(function () {
+                var $btns = $('.layui-layer.layui-layer-page:last .layui-layer-btn .layui-layer-btn0');
+                if (job && !job.running) {
+                    $btns.hide();
+                }
+            }, 50);
+            if (aiJobTimer) {
+                clearInterval(aiJobTimer);
+            }
+            aiJobTimer = setInterval(pollAiJob, 5000);
+            pollAiJob();
+        }
+
+        function startAiCandidateJob(maxArticles, options) {
+            options = options || {};
+            var payload = {
+                max_articles: maxArticles,
+                batch_size: 100
+            };
+            if (options.labelAllUnlabeled) {
+                payload.label_all_unlabeled = true;
+                payload.include_read = !!options.includeRead;
+            } else {
+                payload.scan_mode = options.scanMode || 'full';
+            }
+            requestJSON('/labels/ai-candidate-job', {
+                type: 'POST',
+                contentType: 'application/json',
+                data: JSON.stringify(payload)
+            }).then(function (res) {
+                openAiJobStatusLayer(res.data || {});
+            }).catch(function (err) {
+                layer.msg(err.message || 'AI 任务启动失败', {icon: 2});
+            });
+        }
+
+        function openAiCandidateDialog(watermark, stats) {
+            var wmId = watermark && watermark.last_id ? Number(watermark.last_id) : 0;
+            var wmTime = watermark && watermark.finished_at ? String(watermark.finished_at) : '';
+            var wmHint = wmId
+                ? '当前水位：文章 ID &gt; <b>' + wmId + '</b>'
+                    + (wmTime ? '（上次完整扫描完成：' + wmTime + '）' : '')
+                    + '。仅扫描该位置之后新入库且仍未读的文章。'
+                : '尚无水位记录：第一次选「仅新增」且不限量时会从当前最早未读开始，完整跑完后自动记录水位。';
+            var unlabeledUnread = stats ? Number(stats.unlabeled_unread || 0) : null;
+            var unlabeledAll = stats ? Number(stats.unlabeled_total || 0) : null;
+            var countHint = stats
+                ? ('当前无标签文章：未读 <b>' + unlabeledUnread.toLocaleString() + '</b> 篇'
+                    + '；含已读共 <b>' + unlabeledAll.toLocaleString() + '</b> 篇')
+                : '正在统计无标签文章数量...';
+            layer.open({
+                type: 1,
+                title: 'AI 打标与自动已读',
+                area: ['640px', '520px'],
+                btn: ['开始执行', '取消'],
+                content:
+                    '<div style="padding:18px 22px;font-size:13px;line-height:1.85;">'
+                    + '  <div style="margin-bottom:12px;font-weight:600;">任务类型</div>'
+                    + '  <label style="display:block;margin-bottom:8px;cursor:pointer;">'
+                    + '    <input type="radio" name="aiTaskKind" value="candidate" checked> '
+                    + '    <b>候选确认并自动已读</b>（推荐日常使用）：规则预筛候选 → AI 确认方向标签 → 命中自动已读方向的文章标记已读；已有成功 AI 决策会直接复用缓存。'
+                    + '  </label>'
+                    + '  <label style="display:block;margin-bottom:10px;cursor:pointer;">'
+                    + '    <input type="radio" name="aiTaskKind" value="labelall"> '
+                    + '    <b>全量补标签</b>：找出所有没有任何标签的文章，逐篇送 AI 分类写标签；命中自动已读方向的同样会标记已读。耗时很长，可随时中断，已补标签的文章下次自动跳过。'
+                    + '  </label>'
+                    + '  <div id="aiCandidatePanel" style="margin:0 0 12px 20px;">'
+                    + '    <label style="display:block;margin-bottom:6px;cursor:pointer;">'
+                    + '      <input type="radio" name="aiScanMode" value="full" checked> '
+                    + '      <b>全部未读</b>（默认，从 ID 0 遍历当前所有未读；已读与成功 AI 决策会自动跳过重复处理）'
+                    + '    </label>'
+                    + '    <label style="display:block;cursor:pointer;">'
+                    + '      <input type="radio" name="aiScanMode" value="incremental"> '
+                    + '      <b>仅新增（增量）</b>：只扫上次完整扫描之后新入库的未读文章'
+                    + '    </label>'
+                    + '    <div id="aiWatermarkHint" style="margin:8px 0 0 22px;padding:8px 10px;background:#f4f6f8;border-radius:6px;color:#555;font-size:12px;line-height:1.6;">'
+                    + wmHint
+                    + '    </div>'
+                    + '  </div>'
+                    + '  <div id="aiLabelAllPanel" style="display:none;margin:0 0 12px 20px;">'
+                    + '    <div style="padding:8px 10px;background:#eef6ff;border-radius:6px;color:#1d4e89;font-size:12px;line-height:1.6;margin-bottom:8px;">'
+                    + countHint
+                    + '    </div>'
+                    + '    <label style="display:block;cursor:pointer;">'
+                    + '      <input type="checkbox" id="aiIncludeRead"> '
+                    + '      同时包含<b>已读</b>的无标签文章（默认只处理未读；已读文章只会补标签，不会改写已读状态）'
+                    + '    </label>'
+                    + '    <div style="margin-top:8px;color:#b45309;font-size:12px;line-height:1.6;">'
+                    + '      数万篇逐篇过本机 3B 模型，双并发预计十几到二十小时；建议先把下方数量改成 100 试点，确认效果后再填 0 跑全量。'
+                    + '    </div>'
+                    + '  </div>'
+                    + '  <div style="margin-bottom:10px;">'
+                    + '    <label style="display:block;margin-bottom:6px;">本次最多处理文章数（<b>0 = 不限制</b>；建议先用 100 篇试点）</label>'
+                    + '    <input id="aiMaxArticles" class="layui-input" value="100" inputmode="numeric" style="width:180px;">'
+                    + '  </div>'
+                    + '  <div style="color:#b45309;font-size:12px;">AI 确认后会真实写入标签；命中自动已读方向（Java/C++/生活情绪段子/技术职业讨论等 12 类）的文章会标记已读，已收藏文章始终保护。候选模式的试点（非 0 上限）不会推进增量水位。</div>'
+                    + '</div>',
+                success: function (layero) {
+                    layero.on('change', 'input[name="aiTaskKind"]', function () {
+                        var kind = $('input[name="aiTaskKind"]:checked').val();
+                        if (kind === 'labelall') {
+                            $('#aiCandidatePanel').hide();
+                            $('#aiLabelAllPanel').show();
+                        } else {
+                            $('#aiLabelAllPanel').hide();
+                            $('#aiCandidatePanel').show();
+                        }
+                    });
+                },
+                yes: function (index) {
+                    var kind = $('input[name="aiTaskKind"]:checked').val() || 'candidate';
+                    var raw = $.trim($('#aiMaxArticles').val());
+                    var n = Number(raw);
+                    if (!Number.isFinite(n) || n < 0 || Math.floor(n) !== n) {
+                        layer.msg('请输入 0 或正整数', {icon: 2});
+                        return;
+                    }
+                    if (kind === 'labelall') {
+                        var includeRead = $('#aiIncludeRead').is(':checked');
+                        var scopeText = '任务：全量补标签（所有无标签文章，'
+                            + (includeRead ? '未读 + 已读' : '仅未读') + '）';
+                        var capText = n === 0
+                            ? '不限制数量，将逐篇 AI 分类直到全部完成'
+                            : '先处理 ' + n + ' 篇试点';
+                        layer.close(index);
+                        layer.confirm(
+                            scopeText + '；' + capText + '。会真实写标签，并对命中自动已读方向的未读文章标记已读。确定继续？',
+                            {title: '确认执行写库操作', icon: 3},
+                            function (confirmIndex) {
+                                layer.close(confirmIndex);
+                                startAiCandidateJob(n, {
+                                    labelAllUnlabeled: true,
+                                    includeRead: includeRead
+                                });
+                            }
+                        );
+                        return;
+                    }
+                    var mode = $('input[name="aiScanMode"]:checked').val() || 'full';
+                    var scopeText2 = mode === 'incremental'
+                        ? '扫描范围：仅水位之后的新增未读'
+                        : '扫描范围：全部未读（规则候选预筛）';
+                    var capText2 = n === 0
+                        ? '不限制候选数量，完整跑完后会更新增量水位'
+                        : '先处理 ' + n + ' 篇试点（试点不会推进增量水位）';
+                    layer.close(index);
+                    layer.confirm(
+                        scopeText2 + '；' + capText2 + '，命中自动已读方向的文章会真实标记已读。确定继续？',
+                        {title: '确认执行写库操作', icon: 3},
+                        function (confirmIndex) {
+                            layer.close(confirmIndex);
+                            startAiCandidateJob(n, {scanMode: mode});
+                        }
+                    );
+                }
+            });
+        }
+
+        $('#aiCandidateReadBtn').on('click', function () {
+            requestJSON('/labels/ai-candidate-job').then(function (res) {
+                var job = res.data || {};
+                if (job.running) {
+                    openAiJobStatusLayer(job);
+                    return;
+                }
+                requestJSON('/labels/backfill-stats').then(function (statsRes) {
+                    openAiCandidateDialog(res.watermark || null, statsRes.data || null);
+                }).catch(function () {
+                    openAiCandidateDialog(res.watermark || null, null);
+                });
+            }).catch(function () {
+                openAiCandidateDialog(null, null);
+            });
+        });
+
+        function formatBytes(value) {
+            var n = Number(value || 0);
+            if (!Number.isFinite(n) || n < 0) return '0 B';
+            var units = ['B', 'KB', 'MB', 'GB', 'TB'];
+            var i = 0;
+            while (n >= 1024 && i < units.length - 1) {
+                n = n / 1024;
+                i += 1;
+            }
+            return (i === 0 ? Math.round(n) : n.toFixed(1)) + ' ' + units[i];
+        }
+
+        var cleanupJobTimer = null;
+        var cleanupJobLayerIndex = null;
+
+        function renderCleanupJob(job) {
+            var p = job.progress || {};
+            var lines = [
+                '状态：' + (job.running ? '运行中' : (job.error ? '失败' : '已完成')),
+                '开始：' + (job.started_at || '-'),
+                '结束：' + (job.finished_at || '-'),
+                '阶段：' + (p.phase || '-')
+            ];
+            if (p.phase === 'scan_images' && p.accounts_total) {
+                lines.push('图片依赖扫描：' + (p.accounts_done || 0) + ' / ' + p.accounts_total + ' 个公众号目录');
+            }
+            if (p.total) {
+                lines.push('移动进度：' + (p.done || 0) + ' / ' + p.total);
+            }
+            if (p.moved_files !== undefined) {
+                lines.push('已移动：' + p.moved_files + ' 个文件，' + formatBytes(p.moved_bytes || 0));
+                lines.push('失败：' + (p.failed_files || 0));
+            }
+            if (job.error) {
+                lines.push('错误：' + job.error);
+            }
+            if (job.result) {
+                var r = job.result;
+                lines.push('---- 结果 ----');
+                lines.push('匹配并清理 HTML：' + (r.deleted_candidate_html || 0));
+                lines.push('清理图片：' + (r.deleted_image_files || 0));
+                lines.push('移动文件：' + (r.moved_files || 0));
+                lines.push('释放/移动大小：' + formatBytes(r.moved_bytes || r.total_bytes || 0));
+                lines.push('失败文件：' + (r.failed_files || 0));
+                lines.push('废纸篓目录：' + (r.trash_dir || ''));
+                lines.push('审计清单：' + (r.audit_csv || ''));
+            }
+            $('#cleanupJobStatus').text(lines.join('\n'));
+        }
+
+        function pollCleanupJob() {
+            requestJSON('/context-cleanup/job').then(function (res) {
+                var job = res.data || {};
+                renderCleanupJob(job);
+                if (!job.running && cleanupJobTimer) {
+                    clearInterval(cleanupJobTimer);
+                    cleanupJobTimer = null;
+                }
+            }).catch(function (err) {
+                $('#cleanupJobStatus').text('查询清理任务失败：' + (err.message || err));
+            });
+        }
+
+        function startContextCleanup() {
+            requestJSON('/context-cleanup/job', {
+                type: 'POST',
+                contentType: 'application/json',
+                data: JSON.stringify({confirmed: true, include_images: true})
+            }).then(function (res) {
+                if (cleanupJobLayerIndex !== null) {
+                    layer.close(cleanupJobLayerIndex);
+                }
+                cleanupJobLayerIndex = layer.open({
+                    type: 1,
+                    title: '清理已读且未收藏文章的本地缓存',
+                    area: ['720px', '440px'],
+                    content: '<pre id="cleanupJobStatus" style="margin:0;padding:16px;height:100%;box-sizing:border-box;white-space:pre-wrap;background:#1e1e1e;color:#d4d4d4;font-size:12px;line-height:1.7;overflow:auto;">任务已启动...</pre>',
+                    end: function () {
+                        if (cleanupJobTimer) {
+                            clearInterval(cleanupJobTimer);
+                            cleanupJobTimer = null;
+                        }
+                        cleanupJobLayerIndex = null;
+                    }
+                });
+                renderCleanupJob(res.data || {});
+                if (cleanupJobTimer) clearInterval(cleanupJobTimer);
+                cleanupJobTimer = setInterval(pollCleanupJob, 2000);
+                pollCleanupJob();
+            }).catch(function (err) {
+                layer.msg(err.message || '清理任务启动失败', {icon: 2});
+            });
+        }
+
+        $('#cleanReadContextBtn').on('click', function () {
+            var loadingIndex = layer.load(2, {shade: [0.2, '#000']});
+            requestJSON('/context-cleanup/preview?include_images=0').then(function (res) {
+                layer.close(loadingIndex);
+                var d = res.data || {};
+                if (!d.context_exists) {
+                    layer.alert('缓存目录不存在：' + escapeHtml(d.context_dir || ''), {title: '无法清理'});
+                    return;
+                }
+                if (!Number(d.matched_html_files || 0)) {
+                    layer.alert('没有找到可安全清理的已读未收藏文章 HTML 缓存。', {title: '无需清理'});
+                    return;
+                }
+                var html = [
+                    '<div style="line-height:1.8;font-size:13px;padding:4px 8px;">',
+                    '<div><b>清理范围：</b>数据库中 read_status=1 且 favorite=0 的文章对应的本地 HTML 缓存。</div>',
+                    '<div>缓存目录：' + escapeHtml(d.context_dir) + '</div>',
+                    '<div>已读未收藏文章：<b>' + escapeHtml(d.db_candidate_articles || 0) + '</b> 篇</div>',
+                    '<div>匹配本地 HTML：<b>' + escapeHtml(d.matched_html_files || 0) + '</b> 个，' + formatBytes(d.html_bytes) + '</div>',
+                    '<div>图片：确认后扫描公众号 images 目录，只清理仅被本次 HTML 引用的独占图片。</div>',
+                    '<div style="color:#b26a00;">仍被保留文章引用的共享图片不会删除。</div>',
+                    '<div style="color:#c00;">文件会移动到 macOS 废纸篓，并生成 CSV 审计清单；确认要继续吗？</div>',
+                    '</div>'
+                ].join('');
+                layer.confirm(html, {
+                    title: '确认清理已读未收藏缓存',
+                    icon: 3,
+                    area: ['620px', 'auto'],
+                    btn: ['确认清理', '取消']
+                }, function (confirmIndex) {
+                    layer.close(confirmIndex);
+                    startContextCleanup();
+                });
+            }).catch(function (err) {
+                layer.close(loadingIndex);
+                layer.msg(err.message || '扫描缓存失败', {icon: 2});
+            });
+        });
+
+        form.on('select(label-filter)', function (data) {
+            wheres.label_id = data.value || '';
+            table.reload('testReload', {page: {curr: 1}, where: wheres});
+        });
+
+        loadLabelOptions();
+
+        $('#search').on('click', function () {
+            console.log(123)
+            wheres.search = document.getElementById("demoReload").value
+            delete wheres["page"]
+            delete wheres["limit"]
+            console.log(wheres)
+            table.reload('testReload', {
+                page: {
+                    curr: 1 //重新从第 1 页开始
+                },
+                where: wheres
+            });
+        });
+        $('#demoReload').on('keydown', function (e) {
+            if (e.keyCode === 13) {
+                $('#search').click()
+            }
+        });
+
+        // 初始化WebSocket连接
+        var socket = io('http://{{addr}}:{{port}}');
+        console.log('正在连接WebSocket服务器:', 'http://{{addr}}:{{port}}');
+
+        // 连接失败事件
+        socket.on('connect_error', function (error) {
+            console.error('WebSocket连接失败:', error);
+        });
+
+        // 连接超时事件
+        socket.on('connect_timeout', function () {
+            console.error('WebSocket连接超时');
+        });
+
+        // 连接成功事件
+        socket.on('connect', function () {
+            console.log('WebSocket连接已建立');
+        });
+
+        // 接收服务器发送的刷新消息
+        socket.on('sync_data', function (data) {
+            console.log('收到同步消息:', data);
+            if (data.action === 'refresh') {
+                // 主动刷新页面
+                $('#search').click();
+                // 可以添加通知提示
+                layer.msg(data.message, {icon: 1});
+            }
+        });
+
+        // 连接断开事件
+        socket.on('disconnect', function () {
+            console.log('WebSocket连接已断开');
+        });
+        form.on('checkbox(demo-checkbox-filter)', function (data) {
+            var elem = data.elem; // 获得 checkbox 原始 DOM 对象
+            if (elem.checked === true) {
+                var acc = JSON.parse(wheres.account)
+                acc.push(elem.value)
+                wheres.account = JSON.stringify(acc)
+            } else {
+                var filteredArray = JSON.parse(wheres.account).filter(item => item !== elem.value);
+                wheres.account = JSON.stringify(filteredArray)
+            }
+            console.log(wheres.account)
+            $('#search').click()
+        });
+        form.on('checkbox(account-display)', function (data) {
+            $("#account-display").toggle()
+        });
+        form.on('radio(read-radio-filter)', function (data) {
+            var elem = data.elem; // 获得 checkbox 原始 DOM 对象
+            wheres.read = elem.value
+            console.log(wheres.read)
+            $('#search').click()
+
+        });
+        form.on('radio(fav-radio-filter)', function (data) {
+            var elem = data.elem; // 获得 checkbox 原始 DOM 对象
+            wheres.fav = elem.value
+            console.log(wheres.fav)
+            $('#search').click()
+
+        });
+        // 状态 - 开关操作
+        form.on('switch(fav-status)', function (obj) {
+            console.log(obj)
+            if (obj.elem.checked) {
+                $.ajax({
+                    url: `/fav-status/up/${obj.elem.getAttribute("db_id")}`,
+                    type: "post",
+                    success: function (data) {
+                    }
+                });
+            } else {
+                $.ajax({
+                    url: `/fav-status/down/${obj.elem.getAttribute("db_id")}`,
+                    type: "post",
+                    success: function (data) {
+                    }
+                });
+            }
+        });
+        form.on('switch(read-status)', function (obj) {
+            console.log(obj)
+            if (obj.elem.checked) {
+                $.ajax({
+                    url: `/read-status/up/${obj.elem.getAttribute("db_id")}`,
+                    type: "post",
+                    success: function (data) {
+                    }
+                });
+            } else {
+                $.ajax({
+                    url: `/read-status/down/${obj.elem.getAttribute("db_id")}`,
+                    type: "post",
+                    success: function (data) {
+                    }
+                });
+            }
+        });
+
+
+    });
+</script>
+</body>
+</html>

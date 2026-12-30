@@ -438,6 +438,20 @@ _SCREEN_AUTH_DISABLED_UNTIL = 0.0
 _SCREEN_WARNED = False
 
 
+def _resolve_screencapture():
+    """launchd 重启后进程 PATH 常缺 /usr/sbin，裸 'screencapture' 会抛
+    FileNotFoundError（Errno 2），导致 -2014 恢复流程截图失败、反复卡住。
+    解析为绝对路径，兜底 which。"""
+    for cand in ("/usr/sbin/screencapture", "/usr/bin/screencapture"):
+        if os.path.exists(cand):
+            return cand
+    import shutil
+    return shutil.which("screencapture") or "screencapture"
+
+
+_SCREENCAPTURE_BIN = _resolve_screencapture()
+
+
 def screen_capture_authorized(force=False):
     """屏幕录制权限检测；未授权时进入 60 秒冷却，避免反复拉起系统弹窗。
 
@@ -497,7 +511,7 @@ def screenshot_weread(path=None):
     except OSError:
         pass
     ret = subprocess.run(
-        ["screencapture", "-x", "-o", f"-l{window_id}", path],
+        [_SCREENCAPTURE_BIN, "-x", "-o", f"-l{window_id}", path],
         check=False,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -612,52 +626,91 @@ def _find_dialog_bands(img):
     return header, confirm
 
 
+def _ocr_inprocess(image_path):
+    """进程内 Vision OCR（开发态用；打包态主二进制重签后会被 ANE 拒绝）。"""
+    global _VISION_REQUEST_CLASS, _VISION_HANDLER_CLASS
+    if _VISION_REQUEST_CLASS is None:
+        import objc
+
+        objc.loadBundle(
+            "Vision", globals(),
+            bundle_path="/System/Library/Frameworks/Vision.framework",
+        )
+        _VISION_REQUEST_CLASS = objc.lookUpClass("VNRecognizeTextRequest")
+        _VISION_HANDLER_CLASS = objc.lookUpClass("VNImageRequestHandler")
+    from Foundation import NSURL
+    from PIL import Image
+
+    with Image.open(image_path) as im:
+        width, height = im.size
+    request = _VISION_REQUEST_CLASS.alloc().init()
+    request.setRecognitionLanguages_(["zh-Hans", "en-US"])
+    request.setRecognitionLevel_(0)  # accurate
+    request.setUsesLanguageCorrection_(False)
+    url = NSURL.fileURLWithPath_(image_path)
+    handler = _VISION_HANDLER_CLASS.alloc().initWithURL_options_(url, None)
+    handler.performRequests_error_([request], None)
+    boxes = []
+    for obs in request.results() or []:
+        candidates = obs.topCandidates_(1)
+        if not candidates:
+            continue
+        text = str(candidates[0].string())
+        bb = obs.boundingBox()
+        x0 = bb.origin.x * width
+        x1 = (bb.origin.x + bb.size.width) * width
+        y0 = (1.0 - bb.origin.y - bb.size.height) * height
+        y1 = (1.0 - bb.origin.y) * height
+        boxes.append((text, x0, y0, x1, y1))
+    return boxes
+
+
+def _ocr_subprocess(image_path):
+    """打包态：用原始 runtime/bin/python3.12（adhoc linker 签名，Vision 可用）
+    子进程识别。主程序二进制经证书重签后进程内 Vision 的 performRequests
+    恒返回 False，故 OCR 与主二进制签名解耦，交给保留原始签名的 runtime 原件。
+    """
+    import sys
+    import json
+    import subprocess
+
+    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "ocr_helper.py")
+    exe = os.path.realpath(sys.executable)
+    contents = os.path.dirname(os.path.dirname(exe))  # MacOS/x -> Contents
+    rt_py = os.path.join(contents, "Resources", "runtime", "bin", "python3.12")
+    py = rt_py if os.path.exists(rt_py) else sys.executable
+    proc = subprocess.run(
+        [py, "-B", helper, image_path],
+        capture_output=True, text=True, timeout=60,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or "").strip()[:200]
+                           or f"ocr_helper exit {proc.returncode}")
+    data = json.loads(proc.stdout or "[]")
+    return [(str(t), float(a), float(b), float(c), float(d))
+            for t, a, b, c, d in data]
+
+
 def _ocr_text_boxes(image_path):
     """用 macOS Vision 识别截图文字，返回 [(text, x0,y0,x1,y1), ...]。
 
     坐标统一为图片像素、左上角原点。Vision 不可用时返回 []，
     调用方必须按「无法确认弹窗」处理，不能退回纯蓝色几何点击。
     """
-    global _VISION_REQUEST_CLASS, _VISION_HANDLER_CLASS, _OCR_WARNED
+    global _OCR_WARNED
     try:
-        if _VISION_REQUEST_CLASS is None:
-            import objc
-
-            objc.loadBundle(
-                "Vision", globals(),
-                bundle_path="/System/Library/Frameworks/Vision.framework",
-            )
-            _VISION_REQUEST_CLASS = objc.lookUpClass("VNRecognizeTextRequest")
-            _VISION_HANDLER_CLASS = objc.lookUpClass("VNImageRequestHandler")
         st = os.stat(image_path)
         key = (os.path.abspath(image_path), st.st_mtime_ns, st.st_size)
         cached = _OCR_CACHE.get(key)
         if cached is not None:
             return cached
-        from Foundation import NSURL
-        from PIL import Image
-
-        with Image.open(image_path) as im:
-            width, height = im.size
-        request = _VISION_REQUEST_CLASS.alloc().init()
-        request.setRecognitionLanguages_(["zh-Hans", "en-US"])
-        request.setRecognitionLevel_(0)  # accurate
-        request.setUsesLanguageCorrection_(False)
-        url = NSURL.fileURLWithPath_(image_path)
-        handler = _VISION_HANDLER_CLASS.alloc().initWithURL_options_(url, None)
-        handler.performRequests_error_([request], None)
-        boxes = []
-        for obs in request.results() or []:
-            candidates = obs.topCandidates_(1)
-            if not candidates:
-                continue
-            text = str(candidates[0].string())
-            bb = obs.boundingBox()
-            x0 = bb.origin.x * width
-            x1 = (bb.origin.x + bb.size.width) * width
-            y0 = (1.0 - bb.origin.y - bb.size.height) * height
-            y1 = (1.0 - bb.origin.y) * height
-            boxes.append((text, x0, y0, x1, y1))
+        try:
+            from weread_crawler.config import PACKAGED
+        except Exception:
+            PACKAGED = False
+        boxes = _ocr_subprocess(image_path) if PACKAGED \
+            else _ocr_inprocess(image_path)
         if len(_OCR_CACHE) > 6:
             _OCR_CACHE.clear()
         _OCR_CACHE[key] = boxes

@@ -34,7 +34,7 @@
   - 层 1：`weread_crawler/api.py` `_call()` AuthExpired → `session.renew()` 自动重试 1 次（wr_rt 还有效时 wr_skey 自动续）；
   - 层 2：`sub/crawl.py` 主循环 catch AuthExpired → 弹 QR 窗口扫码 → 成功 continue 重试；
   - 层 3：auth-heartbeat daemon 线程每 `WEREAD_AUTH_RENEW_INTERVAL`（默认 1800s）调 `session.ensure(interactive=False)` 静默续期。
-- **定期自动清理**：`sub/crawl.py` periodic-cleanup daemon 线程每 `WEREAD_PERIODIC_CLEANUP_INTERVAL`（默认 600s）跑 context_cleanup，触发 cleanup_start/done 通知 floating 的图标亮旋转环。间隔语义 = 上一轮**结束后**再等。
+- **定期自动清理**（默认关闭）：`sub/crawl.py` periodic-cleanup daemon 线程每 `WEREAD_PERIODIC_CLEANUP_INTERVAL`（默认 0=关闭，可设 600 等正数）跑 context_cleanup，触发 cleanup_start/done 通知 floating 的图标亮旋转环。间隔语义 = 上一轮**结束后**再等。
 - **关键消息保证投递**：`status_queue`（maxsize=100）爬虫 progress 积压时 `put_nowait` 会丢 cleanup_start/done 等关键消息 → 关键消息用 `put(timeout=5)` 重试，非关键（progress/article）才 `put_nowait`。
 - **风控指数退避**（sub/crawl.py `_start_unknown_risk_backoff`）：起点 1800s，exponent 封顶 2（不是 4），总 delay 封顶 7200s（不是 21600s）。冷却完**自动试探**（`_probe_risk_clear` 每 `WEREAD_RISK_PROBE` 秒一次，默认 60s，范围 60~600s），成功立刻恢复爬；手动 wake_event 也能立刻打断。**冷却不再傻等**，每 1min 发轻量 GET `/web/shelf` 试探风控是否解除。
 - **WeReadSession API**：构造函数 `__init__` 已自动 `_load()` session.json 并 `_apply_cookies()` → 实例化后直接用 `.http.get()`，不要额外调 `load()`。`WeReadSession.http` 是 `impersonate_requests.Session(impersonate="chrome")`，模拟 Chrome 指纹。类名是 **`WeReadSession` / `WeReadClient`**，不是 `WeReadAPI`。
@@ -105,7 +105,7 @@
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `WEREAD_AUTH_RENEW_INTERVAL` | 1800 | 登录态心跳续期秒数；0=关闭 |
-| `WEREAD_PERIODIC_CLEANUP_INTERVAL` | 600 | 自动清理间隔秒数（上一轮结束后等）；0=关闭 |
+| `WEREAD_PERIODIC_CLEANUP_INTERVAL` | 0 | 自动清理间隔秒数（上一轮结束后等）；0=关闭（默认） |
 | `WEREAD_RISK_PROBE` | 60 | 风控冷却期间试探间隔秒数（60~600） |
 | `WEREAD_VISION_PROVIDER` | deepseek | deepseek / ollama / manual |
 | `RATE_LIMIT_BACKOFF` | 900 | -2014 限流退避基础秒数 |

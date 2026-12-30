@@ -22,9 +22,10 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from sub.db import mysql
+from weread_crawler.config import DATA_DIR
 
 ROOT = Path(__file__).resolve().parent.parent
-OUT_ROOT = ROOT / "data" / "auto_read"
+OUT_ROOT = DATA_DIR / "auto_read"
 
 # ---------------------------------------------------------------------------
 # 数据库结构与种子标签
@@ -193,6 +194,16 @@ POSTGRES_RE = re.compile(
     r"(?<![a-z0-9])(?:postgresql|postgres|psql|pgvector|pgsql)(?![a-z0-9])",
     re.I,
 )
+
+K8S_TITLE_RE = re.compile(
+    r"(?<![a-z0-9])(?:kubernetes|k8s|kubelet|kubectl|kubeadm|kube-proxy|"
+    r"kube-scheduler|kube-apiserver|kube-controller|kubeconfig|kubesphere|"
+    r"k3s|minikube|coredns)(?![a-z0-9])|"
+    r"(?:Kubernetes|K8s|k8s)\s*(?:集群|调度|网络|存储|容器|部署|实战|指南|排错|安装)",
+    re.I,
+)
+K8S_BODY_RE = K8S_TITLE_RE
+
 
 PHOTO_STRONG_TITLE_RE = re.compile(
     r"(摄影|摄影师|摄影作品|摄像(?!头)|摄像机|相机|快门|光圈|感光度|"
@@ -518,6 +529,15 @@ def _rule_postgresql(t: str, h: str, b: str) -> tuple[float, str] | None:
     return None
 
 
+def _rule_k8s(t: str, h: str, b: str) -> tuple[float, str] | None:
+    if K8S_TITLE_RE.search(t):
+        return 0.95, "标题命中 Kubernetes/K8s 等强关键词"
+    terms = _matched_terms(K8S_BODY_RE, b)
+    if len(terms) >= 2:
+        return 0.78, "摘要/正文多次出现 Kubernetes 生态关键词：" + ",".join(sorted(terms)[:5])
+    return None
+
+
 def _rule_photo(t: str, h: str, b: str) -> tuple[float, str] | None:
     if PHOTO_PRODUCT_VLOG_RE.search(t):
         return None
@@ -718,6 +738,7 @@ BUILTIN_RULES = {
     "cpp": _rule_cpp,
     "ruby": _rule_ruby,
     "postgresql": _rule_postgresql,
+    "kubernetes": _rule_k8s,
     "photo_video": _rule_photo,
     "travel_outdoor": _rule_travel,
     "life_emotion": _rule_life,

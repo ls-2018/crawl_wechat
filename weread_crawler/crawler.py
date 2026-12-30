@@ -350,11 +350,11 @@ class Crawler:
         return re.sub(r'(<img[^>]*\bsrc=")([^"]+)(")', repl, html)
 
     @classmethod
-    def _save_context(cls, account_title, item, content_html):
+    def _save_context(cls, account_title, item, content_html, context_dir=None):
         """文章详情落盘：CONTEXT_DIR/<账号>/<日期>_<review_id>.html（美观模板），已存在则跳过。"""
         try:
             safe = re.sub(r'[\\/:*?"<>|\s]+', "_", account_title or "unknown").strip("_")[:60]
-            d = config.CONTEXT_DIR / (safe or "unknown")
+            d = (Path(context_dir) if context_dir else config.CONTEXT_DIR) / (safe or "unknown")
             d.mkdir(parents=True, exist_ok=True)
             pt = item.get("publish_time")
             date = time.strftime("%Y-%m-%d", time.localtime(pt)) if pt else ""

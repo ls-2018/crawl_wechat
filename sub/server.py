@@ -13,6 +13,7 @@ from sub.config import *
 from sub.db import mysql
 from sub import labels as label_service
 from sub import context_cleanup as cleanup_service
+from sub import offline_download as offline_service
 
 try:
     from weread_crawler.logstamp import install as _install_logstamp
@@ -85,6 +86,19 @@ _context_cleanup_job: dict = {
     "result": None,
     "error": "",
 }
+
+_offline_job_lock = threading.Lock()
+_offline_job: dict = {
+    "running": False,
+    "started_at": "",
+    "finished_at": "",
+    "params": {},
+    "progress": {},
+    "result": None,
+    "error": "",
+    "stop_requested": False,
+}
+_offline_cancel_event: threading.Event | None = None
 
 
 def ensure_label_schema():
@@ -763,6 +777,119 @@ def context_cleanup_job():
             "status": 200,
             "message": "已读未收藏文章缓存清理任务已启动",
             "data": copy.deepcopy(_context_cleanup_job),
+        })
+
+
+@app.route("/offline-download/preview", methods=["GET"])
+def offline_download_preview():
+    if not is_trusted_client():
+        return label_error_response(PermissionError("仅允许本机客户端预览离线下载"), 403)
+    try:
+        return jsonify({
+            "status": 200,
+            "message": "",
+            "data": offline_service.preview(),
+        })
+    except Exception as exc:
+        logging.exception("Offline download preview failed")
+        return label_error_response(exc, 500)
+
+
+def _run_offline_download_job(params: dict) -> None:
+    try:
+        def update_progress(progress: dict) -> None:
+            with _offline_job_lock:
+                _offline_job["progress"].update(progress or {})
+
+        result = offline_service.run_download(
+            progress_callback=update_progress,
+            cancel_event=_offline_cancel_event,
+        )
+        with _offline_job_lock:
+            _offline_job.update({
+                "running": False,
+                "finished_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "result": result,
+                "error": "",
+            })
+    except Exception as exc:
+        logging.exception("Offline download job failed")
+        with _offline_job_lock:
+            _offline_job.update({
+                "running": False,
+                "finished_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "error": f"{type(exc).__name__}: {exc}",
+            })
+
+
+@app.route("/offline-download/job", methods=["GET", "POST"])
+def offline_download_job():
+    if request.method == "GET":
+        with _offline_job_lock:
+            return jsonify({
+                "status": 200,
+                "message": "",
+                "data": copy.deepcopy(_offline_job),
+            })
+
+    if not is_trusted_client():
+        return label_error_response(PermissionError("仅允许本机或受信任客户端启动离线下载"), 403)
+
+    body = json_body()
+    if body.get("confirmed") is not True:
+        return label_error_response(ValueError("请在页面确认后再启动离线下载"), 400)
+
+    with _offline_job_lock:
+        if _offline_job.get("running"):
+            return jsonify({
+                "status": 409,
+                "message": "已有离线下载任务在运行",
+                "data": copy.deepcopy(_offline_job),
+            }), 409
+
+        params = {}
+        _offline_job.update({
+            "running": True,
+            "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "finished_at": "",
+            "params": params,
+            "progress": {"phase": "started"},
+            "result": None,
+            "error": "",
+            "stop_requested": False,
+        })
+        global _offline_cancel_event
+        _offline_cancel_event = threading.Event()
+
+    thread = threading.Thread(
+        target=_run_offline_download_job, args=(params,), daemon=True)
+    thread.start()
+    with _offline_job_lock:
+        return jsonify({
+            "status": 200,
+            "message": "离线下载任务已启动",
+            "data": copy.deepcopy(_offline_job),
+        })
+
+
+@app.route("/offline-download/job/stop", methods=["POST", "DELETE"])
+def offline_download_job_stop():
+    if not is_trusted_client():
+        return label_error_response(PermissionError("仅允许本机或受信任客户端停止离线下载"), 403)
+    with _offline_job_lock:
+        if not _offline_job.get("running"):
+            return jsonify({
+                "status": 404,
+                "message": "当前没有离线下载任务在运行",
+                "data": copy.deepcopy(_offline_job),
+            }), 404
+        if _offline_cancel_event is not None:
+            _offline_cancel_event.set()
+        _offline_job["stop_requested"] = True
+        return jsonify({
+            "status": 200,
+            "message": "停止请求已发送，当前文章处理完后会退出",
+            "data": copy.deepcopy(_offline_job),
         })
 
 

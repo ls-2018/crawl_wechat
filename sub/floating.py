@@ -105,6 +105,23 @@ def _cleanup_progress_text(progress):
     return "正在清理文章缓存…"
 
 
+def _offline_progress_text(progress):
+    progress = progress or {}
+    phase = progress.get("phase")
+    if phase == "scanning":
+        scanned = int(progress.get("scanned") or 0)
+        return f"离线扫描本地缓存 · {scanned} 篇"
+    total = int(progress.get("total") or 0)
+    done = int(progress.get("done") or 0)
+    if total:
+        text = f"离线下载 {done}/{total}"
+        failed = int(progress.get("failed") or 0)
+        if failed:
+            text += f" · 失败 {failed}"
+        return text
+    return "离线下载准备中…"
+
+
 def _ai_progress_text(progress):
     progress = progress or {}
     phase = progress.get("phase")
@@ -202,6 +219,9 @@ class FloatingView(NSView):
     def cleanArticles_(self, sender):
         self.controller.clean_articles()
 
+    def offlineDownload_(self, sender):
+        self.controller.offline_download()
+
     def autoRead_(self, sender):
         self.controller.auto_read()
 
@@ -254,6 +274,10 @@ class FloatingApp:
         self._cleanup_preview_pending = False
         self._cleanup_preview_data = None
         self._cleanup_preview_error = None
+        self._offline_busy = False
+        self._offline_preview_pending = False
+        self._offline_preview_data = None
+        self._offline_preview_error = None
         self._ai_busy = False
         # 导出清单 / 整理分组是 subprocess 长任务（历史上用 getattr 防御读取），
         # 这里显式初始化，供按钮执行态特效统一读取。
@@ -291,7 +315,7 @@ class FloatingApp:
         self.icon_color = NSColor.colorWithCalibratedWhite_alpha_(0.96, 1.0)
         self.status_color = NSColor.colorWithCalibratedWhite_alpha_(0.82, 1.0)
         self.dot_color = NSColor.colorWithCalibratedWhite_alpha_(0.55, 1.0)
-        self.icon_scales = [1.0] * 8
+        self.icon_scales = [1.0] * 9
 
         self.text_shadow = NSShadow.alloc().init()
         self.text_shadow.setShadowColor_(
@@ -300,26 +324,25 @@ class FloatingApp:
         self.text_shadow.setShadowBlurRadius_(4.0)
         self.text_shadow.setShadowOffset_(NSMakeSize(0, -1))
 
-        # 圆盘共 8 个入口：原有 6 个功能的角度保持不变
-        # （0/45/135/180/225/315°），新增「清理文章」(90°) 与
-        # 「自动标记已读」(270°) 填入正上、正下空位，形成八向均匀布局；
-        # 全部 8 个功能同时保留在右键菜单中。
+        # 圆盘共 9 个入口，按 40° 均匀分布；全部功能同时保留在右键菜单中。
         self.icons = [
             {"kind": "group", "hint": "整理公众号分组", "angle": 0,
              "action": self.group_mp},
-            {"kind": "weread", "hint": "打开微信读书", "angle": 45,
+            {"kind": "weread", "hint": "打开微信读书", "angle": 40,
              "action": self.open_weread},
             {"kind": "clean", "hint": "清理文章：已读且未收藏的本地缓存",
-             "angle": 90, "action": self.clean_articles},
-            {"kind": "house", "hint": "打开 Web 页面", "angle": 135,
+             "angle": 80, "action": self.clean_articles},
+            {"kind": "house", "hint": "打开 Web 页面", "angle": 120,
              "action": self.open_web},
-            {"kind": "export", "hint": "导出微信公众号清单", "angle": 180,
+            {"kind": "export", "hint": "导出微信公众号清单", "angle": 160,
              "action": self.export_mp},
-            {"kind": "sync", "hint": "立即同步", "angle": 225,
+            {"kind": "offline", "hint": "离线下载：未读或已收藏文章存本地",
+             "angle": 200, "action": self.offline_download},
+            {"kind": "sync", "hint": "立即同步", "angle": 240,
              "action": self.sync_now},
             {"kind": "read", "hint": "自动标记已读：AI 确认候选并写标签",
-             "angle": 270, "action": self.auto_read},
-            {"kind": "close", "hint": "退出", "angle": 315,
+             "angle": 280, "action": self.auto_read},
+            {"kind": "close", "hint": "退出", "angle": 320,
              "action": self.quit_app},
         ]
 
@@ -397,6 +420,7 @@ class FloatingApp:
         add("清理已读文章缓存", "cleanArticles:")
         add("AI 候选确认并自动已读", "autoRead:")
         add("导出微信公众号清单", "exportMp:")
+        add("离线下载未读/收藏文章", "offlineDownload:")
         add("整理公众号分组", "groupMp:")
         menu.addItem_(NSMenuItem.separatorItem())
         add("退出", "quitApp:")
@@ -424,6 +448,8 @@ class FloatingApp:
         kind = self.icons[index]["kind"]
         if kind == "clean":
             return self._cleanup_preview_pending or self._cleanup_busy
+        if kind == "offline":
+            return self._offline_preview_pending or self._offline_busy
         if kind == "read":
             return self._ai_busy
         if kind == "group":
@@ -774,6 +800,17 @@ class FloatingApp:
             path.lineToPoint_(NSMakePoint(cx - 1.6 * s, cy - 4.6 * s))
             path.moveToPoint_(NSMakePoint(cx + 1.8 * s, cy + 2.0 * s))
             path.lineToPoint_(NSMakePoint(cx + 1.6 * s, cy - 4.6 * s))
+        elif kind == "offline":
+            # 离线下载：向下箭头 + 底部双层存档线（与导出托盘区分）
+            path.moveToPoint_(NSMakePoint(cx, cy + 6.8 * s))
+            path.lineToPoint_(NSMakePoint(cx, cy - 0.6 * s))
+            path.moveToPoint_(NSMakePoint(cx - 3.6 * s, cy + 3.0 * s))
+            path.lineToPoint_(NSMakePoint(cx, cy - 0.6 * s))
+            path.lineToPoint_(NSMakePoint(cx + 3.6 * s, cy + 3.0 * s))
+            path.moveToPoint_(NSMakePoint(cx - 6.0 * s, cy - 3.6 * s))
+            path.lineToPoint_(NSMakePoint(cx + 6.0 * s, cy - 3.6 * s))
+            path.moveToPoint_(NSMakePoint(cx - 4.2 * s, cy - 6.6 * s))
+            path.lineToPoint_(NSMakePoint(cx + 4.2 * s, cy - 6.6 * s))
         elif kind == "read":
             # 自动标记已读：粗对勾
             NSGraphicsContext.saveGraphicsState()
@@ -962,8 +999,10 @@ class FloatingApp:
             # 所有；队列消息仍照常取走丢弃，避免恢复后积压刷屏。
             if (
                 self._cleanup_busy
+                or self._offline_busy
                 or self._ai_busy
                 or self._cleanup_preview_pending
+                or self._offline_preview_pending
                 or self._grouping
                 or self._exporting
             ):
@@ -1262,6 +1301,11 @@ class FloatingApp:
 
     def _pump_pending_dialogs(self):
         """预览请求在后台线程完成，回到主线程弹出 NSAlert。"""
+        if self._offline_preview_pending and (
+            self._offline_preview_data is not None
+            or self._offline_preview_error is not None
+        ):
+            self._pump_offline_dialog()
         if not self._cleanup_preview_pending:
             return
         if self._cleanup_preview_data is None and self._cleanup_preview_error is None:
@@ -1392,6 +1436,176 @@ class FloatingApp:
                     + (f"，失败 {failed} 个" if failed else ""),
                     "审计清单见 data/context_cleanup/",
                 )
+                return
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def offline_download(self):
+        """离线下载未读或已收藏文章到本地 context（与网页同款后台任务）。"""
+        if self._offline_busy:
+            self.status_text = "离线下载进行中，可在网页查看进度"
+            return
+        if self._offline_preview_pending:
+            return
+        self._offline_preview_pending = True
+        self._offline_preview_data = None
+        self._offline_preview_error = None
+        self.status_text = "正在扫描待离线下载文章…"
+        self._set_busy_dot(True)
+
+        def _preview():
+            try:
+                data = self._api_request(
+                    "GET", "/offline-download/preview", timeout=180
+                )
+                self._offline_preview_data = data or {}
+            except Exception as exc:
+                self._offline_preview_error = str(exc)
+
+        threading.Thread(target=_preview, daemon=True).start()
+
+    def _pump_offline_dialog(self):
+        self._offline_preview_pending = False
+        data = self._offline_preview_data or {}
+        error = self._offline_preview_error
+        self._offline_preview_data = None
+        self._offline_preview_error = None
+        if error:
+            self._set_busy_dot(False)
+            self.status_text = "离线下载扫描失败"
+            self._alert("扫描离线下载清单失败", str(error)[:500], ["知道了"])
+            return
+        pending = int(data.get("pending_articles") or 0)
+        if pending <= 0:
+            self._set_busy_dot(False)
+            self.status_text = "未读/收藏文章均已有本地缓存"
+            self._alert(
+                "无需下载",
+                "未读或已收藏的文章均已有本地离线 HTML。\n"
+                f"范围内文章：{int(data.get('total_articles') or 0)} 篇",
+                ["好"],
+            )
+            return
+        free_bytes = int(data.get("free_bytes") or 0)
+        est_bytes = int(data.get("estimated_bytes") or 0)
+        message = (
+            "下载范围：未读或已收藏的文章（HTML + 本地图片）\n"
+            f"范围内文章：{int(data.get('total_articles') or 0)} 篇，"
+            f"本地已有：{int(data.get('existing_html') or 0)} 篇（自动跳过）\n"
+            f"本次待下载：{pending} 篇\n"
+            f"预计新增占用：约 {_format_bytes(est_bytes)}\n"
+            f"磁盘剩余：{_format_bytes(free_bytes)}\n\n"
+        )
+        if free_bytes < est_bytes:
+            min_free = _format_bytes(data.get("min_free_bytes") or 0)
+            message += f"磁盘剩余小于预计占用，剩余不足 {min_free} 时任务会自动停止。\n\n"
+        message += "下载会限速逐篇抓取，可在网页查看进度或停止任务。"
+        result = self._alert(
+            "确认离线下载未读/收藏文章？", message, ["开始下载", "取消"]
+        )
+        if result != NSAlertFirstButtonReturn:
+            self._set_busy_dot(False)
+            self.status_text = "已取消离线下载"
+            return
+        self._start_offline_job()
+
+    def _start_offline_job(self):
+        self._offline_busy = True
+        self.status_text = "正在启动离线下载任务…"
+        self._set_busy_dot(True)
+
+        def _run():
+            try:
+                self._api_request(
+                    "POST",
+                    "/offline-download/job",
+                    {"confirmed": True},
+                    timeout=30,
+                )
+            except Exception as exc:
+                self._offline_busy = False
+                self.status_text = "离线下载启动失败"
+                self.dot_color = NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                    0.94, 0.27, 0.27, 1.0
+                )
+                self.view.setNeedsDisplay_(True)
+                _notify("离线下载启动失败", str(exc)[:160], "")
+                return
+
+            last_text = ""
+            poll_errors = 0
+            while True:
+                time.sleep(2.0)
+                try:
+                    job = self._api_request(
+                        "GET", "/offline-download/job", timeout=30
+                    ) or {}
+                    poll_errors = 0
+                except Exception:
+                    poll_errors += 1
+                    if poll_errors >= 150:
+                        self._offline_busy = False
+                        self.status_text = "离线下载进度查询中断"
+                        self._set_busy_dot(False)
+                        return
+                    continue
+
+                if job.get("running"):
+                    text = _offline_progress_text(job.get("progress"))
+                    if text != last_text:
+                        last_text = text
+                        self.status_text = text
+                        self.view.setNeedsDisplay_(True)
+                    continue
+
+                self._offline_busy = False
+                error = str(job.get("error") or "")
+                if error:
+                    self.status_text = "离线下载失败"
+                    self.dot_color = NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                        0.94, 0.27, 0.27, 1.0
+                    )
+                    self.view.setNeedsDisplay_(True)
+                    _notify("离线下载失败", error[:180], "")
+                    return
+
+                result = job.get("result") or {}
+                downloaded = int(result.get("downloaded") or 0)
+                skipped = int(result.get("skipped") or 0)
+                failed = int(result.get("failed") or 0)
+                reason = str(result.get("stop_reason") or "")
+                if result.get("cancelled"):
+                    self.status_text = f"离线下载已停止：已保存 {downloaded} 篇"
+                    self.dot_color = NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                        0.96, 0.62, 0.04, 1.0
+                    )
+                    subtitle = f"已保存 {downloaded} 篇，失败 {failed} 篇"
+                    message = "可重新点击图标继续下载，本地已有文件会自动跳过"
+                elif reason:
+                    self.status_text = f"离线下载中断：已保存 {downloaded} 篇"
+                    self.dot_color = NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                        0.96, 0.62, 0.04, 1.0
+                    )
+                    subtitle = f"已保存 {downloaded} 篇，失败 {failed} 篇"
+                    message = reason[:180]
+                elif failed:
+                    self.status_text = f"离线下载完成：成功 {downloaded}，失败 {failed}"
+                    self.dot_color = NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                        0.96, 0.62, 0.04, 1.0
+                    )
+                    subtitle = f"成功 {downloaded} 篇，跳过 {skipped} 篇，失败 {failed} 篇"
+                    message = "失败文章可稍后重新启动重试"
+                else:
+                    self.status_text = f"离线下载完成：{downloaded} 篇"
+                    self.dot_color = NSColor.colorWithCalibratedRed_green_blue_alpha_(
+                        0.13, 0.77, 0.37, 1.0
+                    )
+                    subtitle = f"成功 {downloaded} 篇"
+                    if skipped:
+                        subtitle += f"，跳过 {skipped} 篇"
+                    message = "全部待下载文章已处理"
+                self.view.setNeedsDisplay_(True)
+                _notify("离线下载结束", subtitle, message)
                 return
 
         threading.Thread(target=_run, daemon=True).start()

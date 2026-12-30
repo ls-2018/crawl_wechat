@@ -27,12 +27,15 @@ def _env_bool(name, default=False):
 
 
 RISK_RETRY_INTERVAL = int(os.getenv("RISK_RETRY_INTERVAL", "180"))
+# -2041 解除后低速爬取窗口（秒）：限流按请求速率，单发试探通过不代表
+# 正常节奏的连续爬取能通过，恢复后先放慢间隔熬过观察期
+RISK_SLOW_RESUME = int(os.getenv("WEREAD_RISK_SLOW_RESUME", "7200"))
 # 登录态心跳续期间隔（秒）：默认 30 分钟访问一次 /web/shelf 让服务端持续下发新 wr_skey，
 # 防止 24-48h 过期；0 为关闭自动心跳续期
 AUTH_RENEW_INTERVAL = int(os.getenv("WEREAD_AUTH_RENEW_INTERVAL", "1800"))
-# 定期自动清理间隔（秒）：默认 10 分钟清一次过期 context、图片缓存、旧备份，
-# 清理过程中悬浮条「清理」图标会亮旋转环；0 为关闭自动清理
-PERIODIC_CLEANUP_INTERVAL = int(os.getenv("WEREAD_PERIODIC_CLEANUP_INTERVAL", "600"))
+# 定期自动清理间隔（秒）：默认 0=关闭；设为正数（如 600）则按间隔自动清过期 context、
+# 图片缓存，清理过程中悬浮条「清理」图标会亮旋转环；也可在设置页手动点「清理」
+PERIODIC_CLEANUP_INTERVAL = int(os.getenv("WEREAD_PERIODIC_CLEANUP_INTERVAL", "0"))
 # 全部公众号历史补完之后，每轮全量轮扫的间隔（秒），默认 1 小时
 DONE_SYNC_INTERVAL = int(os.getenv("WEREAD_DONE_SYNC_INTERVAL", "3600"))
 # 深夜安静时段（小时），期间暂停爬取模拟作息；起=止 表示全天不禁用。
@@ -144,6 +147,8 @@ class Crawl:
         self._solver_thread = None
         # 连续快速再触发风控的次数：服务端风控窗口热着时指数退避冷却
         self._risk_streak = 0
+        # -2041 解除恢复后的低速爬取截止时刻（time.time 秒）
+        self._slow_crawl_until = 0.0
         self._last_risk_at = 0.0
         self._hidden_global_hits = 0
         self._cycle_started = 0.0
@@ -178,8 +183,11 @@ class Crawl:
             while True:
                 # 先做续期，再从上一轮结束时刻算 interval（上一轮结束后再等）
                 try:
+                    # WeReadSession() 构造时已自动 _load() session.json；
+                    # 旧代码调用不存在的 session.load() 抛 AttributeError，
+                    # 被下面的 except 吞掉，导致心跳续期从未生效、
+                    # wr_skey 24-48h 过期后被迫重新扫码
                     session = WeReadSession()
-                    session.load()
                     cookies = dict(session.cookies) if session.cookies else {}
                     wr_rt = cookies.get("wr_rt", "")
                     wr_skey = cookies.get("wr_skey", "")
@@ -191,7 +199,7 @@ class Crawl:
                         if result is not None:
                             self._last_auth_renew = time.time()
                             print(f"[auth] 登录态心跳续期成功"
-                                  f"（vid={result.get('userVid', '')[:6]}）",
+                                  f"（vid={str(result.get('userVid', ''))[:6]}）",
                                   flush=True)
                         else:
                             print("[auth] 登录态心跳续期失败："
@@ -418,41 +426,86 @@ class Crawl:
                     pass
                 if intent_at > backoff_at:
                     runtime_state.clear_backoff()
-                    self._risk_streak = 0
+                    # 不清零 streak：手动点击只是"现在就重试"，不代表惩罚
+                    # 该归零；归零会让反复点击把冷却永远压回 30 分钟不收敛。
+                    # 真正爬成功一个账号时 _defer_check 会自然归零
                     self._last_cycle_risk = False
                     self.risk_hit = False
-                    print("[sync] 收到新的手动同步指令，提前结束风控冷却并重试",
-                          flush=True)
+                    self._slow_crawl_until = time.time() + RISK_SLOW_RESUME
+                    print("[sync] 收到新的手动同步指令，提前结束风控冷却并重试"
+                          f"（低速 {RISK_SLOW_RESUME//60} 分钟）", flush=True)
                     continue
+                # 冷却期间不断轻量试探，风控一解除立刻恢复爬；
+                # 手动唤醒（wake_event）也能立刻打断。不再傻等整个冷却期。
                 # 冷却期间不断轻量试探，风控一解除立刻恢复爬；
                 # 手动唤醒（wake_event）也能立刻打断。不再傻等整个冷却期。
                 probe_interval = int(os.getenv("WEREAD_RISK_PROBE", "60"))
                 probe_interval = max(60, min(probe_interval, 600))
-                deadline = time.monotonic() + remaining
+                try:
+                    cooldown_code = int(backoff.get("code") or 0) or None
+                except (TypeError, ValueError):
+                    cooldown_code = None
+                try:
+                    cooldown_started = float(backoff.get("updated_at") or 0)
+                except (TypeError, ValueError):
+                    cooldown_started = 0.0
+                if cooldown_code == -2041:
+                    # 文章接口按端点流控：冷却头 15 分钟内不试探；之后每
+                    # 15 分钟一次——试探本身也会打到被限接口，太频繁会把
+                    # 服务端滑动窗口一直续热，导致永远不解除
+                    probe_interval = max(probe_interval, int(
+                        os.getenv("WEREAD_RISK2041_PROBE", "900")))
+                    min_wait = int(os.getenv("WEREAD_RISK2041_MIN_WAIT", "900"))
+                else:
+                    min_wait = 0
+                # -2041 实测：单次试探通过就恢复，37 秒后真实爬取又撞限流
+                # （限流按请求速率，单发请求过、爬取突发必挂）。
+                # 要求连续 2 次试探通过才恢复，恢复后先低速爬一轮。
+                required_passes = 2 if cooldown_code == -2041 else 1
+                probe_passes = 0
+                # 冷却截止用墙钟：服务端限流按真实时间解除，用 monotonic
+                # 会被机器休眠冻结，30 分钟冷却被拖成数小时甚至整天。
+                deadline = time.time() + remaining
                 print(f"[sync] 风控冷却 {remaining/60:.1f} 分钟，"
-                      f"每 {probe_interval//60} 分钟试探一次自动解除",
+                      f"每 {probe_interval//60} 分钟试探一次自动解除"
+                      + (f"（前 {min_wait//60} 分钟不试探）" if min_wait else ""),
                       flush=True)
                 while True:
-                    chunk = min(probe_interval, deadline - time.monotonic())
+                    chunk = min(probe_interval, deadline - time.time())
                     if chunk <= 0:
                         break
                     # 支持手动唤醒（wake_event）提前结束冷却
                     if self._wait_with_heartbeat(chunk, "risk-backoff"):
                         print("[sync] 手动唤醒，提前结束风控冷却", flush=True)
                         runtime_state.clear_backoff()
-                        self._risk_streak = 0
+                        # 不清零 streak：清零会让惩罚永远停在第 1 次 30 分钟，
+                        # 反复手动点击反而阻止收敛；成功爬完账号会自然归零
                         self._last_cycle_risk = False
+                        self._slow_crawl_until = time.time() + RISK_SLOW_RESUME
                         continue
                     # 到点试探一下风控是否已解除
-                    if self._probe_risk_clear():
-                        print("[sync] 试探请求通过，风控已解除 → 恢复爬取",
-                              flush=True)
+                    if time.time() - cooldown_started < min_wait:
+                        continue
+                    if self._probe_risk_clear(cooldown_code):
+                        probe_passes += 1
+                        if probe_passes < required_passes:
+                            print(f"[sync] 试探通过（{probe_passes}/"
+                                  f"{required_passes}），保持冷却再确认一次",
+                                  flush=True)
+                            continue
+                        print("[sync] 试探请求通过，风控已解除 → 恢复爬取"
+                              f"（低速 {RISK_SLOW_RESUME//60} 分钟）", flush=True)
                         runtime_state.clear_backoff()
-                        self._risk_streak = 0
-                        self._last_cycle_risk = False
+                        # 不重置 streak：/web/shelf 通过不代表 mp/articles
+                        # 已解除（-2041 是按接口的流控）。若恢复后立刻再撞
+                        # -2041，streak 累积让冷却 30→60→120 分钟递增收敛；
+                        # 真正爬成功一个账号后 _defer_check 会归零。
+                        self._last_cycle_risk = True
+                        self._slow_crawl_until = time.time() + RISK_SLOW_RESUME
                         break
                     # 试探失败，继续等下一个 chunk
-                    left = deadline - time.monotonic()
+                    probe_passes = 0
+                    left = deadline - time.time()
                     if left <= 0:
                         break
                     print(f"[sync] 风控仍热着，剩余 {left/60:.1f} 分钟后再试探",
@@ -614,12 +667,16 @@ class Crawl:
         except Exception:
             pass
 
-    def _probe_risk_clear(self):
+    def _probe_risk_clear(self, code=None):
         """冷却期间试探风控是否解除：访问书架页，成功返回 True。
 
         用 WeReadSession 的 http（已加载同一份 cookie）发最小请求 /web/shelf，
         200 且正文 > 100 字节就算通过；失败（风控码、超时、空壳响应）
         都算「风控未解除」，让外层决定下一步。
+
+        -2041 是按接口（/web/mp/articles）的流控，/web/shelf 通过不代表
+        文章接口已解除——必须再探一次文章接口本身，否则会出现
+        「试探通过→恢复→立刻又 -2041」的每分钟死循环。
         """
         try:
             from weread_crawler.session import WeReadSession
@@ -630,13 +687,51 @@ class Crawl:
                 timeout=(5, 15),
                 allow_redirects=True,
             )
-            if resp.status_code == 200 and len(resp.content) > 100:
-                return True
-            print(f"[sync] 试探请求 200 但内容太短 "
-                  f"({len(resp.content)}B)，判定风控未解除", flush=True)
-            return False
+            if not (resp.status_code == 200 and len(resp.content) > 100):
+                print(f"[sync] 试探请求 200 但内容太短 "
+                      f"({len(resp.content)}B)，判定风控未解除", flush=True)
+                return False
         except Exception as exc:
             print(f"[sync] 试探请求异常（判定风控未解除）：{exc}", flush=True)
+            return False
+        if code != -2041:
+            return True
+        # -2041：追加探测被限流的文章接口
+        try:
+            book_id = ""
+            try:
+                store = open_store()
+                for a in (store.accounts() or []):
+                    if a.get("book_id"):
+                        book_id = a["book_id"]
+                        break
+            except Exception as exc:
+                print(f"[sync] -2041 试探：读取账号列表失败：{exc}", flush=True)
+            if not book_id:
+                print("[sync] -2041 试探：无已知 bookId，无法确认文章接口已解除",
+                      flush=True)
+                return False
+            resp = s.http.get(
+                "https://weread.qq.com/web/mp/articles",
+                params={"bookId": book_id, "offset": 0},
+                timeout=(5, 15),
+                allow_redirects=True,
+            )
+            try:
+                payload = resp.json() or {}
+            except ValueError:
+                payload = {}
+            errcode = int(payload.get("errCode", payload.get("errcode", 0)) or 0)
+            if errcode == -2041:
+                print("[sync] -2041 试探：文章接口仍被限流，风控未解除", flush=True)
+                return False
+            if errcode != 0:
+                print(f"[sync] -2041 试探：文章接口返回 {errcode}，"
+                      "同样视为未解除", flush=True)
+                return False
+            return True
+        except Exception as exc:
+            print(f"[sync] -2041 文章接口试探异常（视为未解除）：{exc}", flush=True)
             return False
 
     def _rate_backoff_delay(self):
@@ -811,6 +906,39 @@ class Crawl:
                 self._finish_rate_recovery(account, delay, "no_dialog")
                 return
 
+            if reason == "blank_capture":
+                # 截图"成功"但内容为空：屏幕录制权限对重打包后的新二进制
+                # 实际失效（preflight 缓存仍报 True）。这不是"无弹窗"，
+                # 也不按普通限流掩盖；明确提示重新授权并打开设置页，
+                # 不计入"3 次转人工"闸门——授权重启后即可自动恢复。
+                delay = 300
+                until = time.time() + delay
+                runtime_state.save_backoff(until, code, self._risk_streak)
+                if account:
+                    self._deferred_until[account] = until
+                print(f"[sync] {code}：截图内容为空，屏幕录制权限实际失效"
+                      f"（{detail}）；请在 系统设置→隐私与安全性→屏幕录制 "
+                      f"关闭再开启「微信公众号」后重启 app；{delay}s 后重试",
+                      flush=True)
+                self._status({"type": "error",
+                              "message": "屏幕录制权限失效：截图为空，请重新授权后重启 app"})
+                self._notify_manual_once(
+                    "屏幕录制权限失效，验证码截图为空。请在 系统设置→隐私与安全性"
+                    "→屏幕录制 中关闭再开启「微信公众号」，然后重启 app")
+                now = time.time()
+                if now - getattr(self, "_screen_settings_opened_at", 0) >= 1800:
+                    self._screen_settings_opened_at = now
+                    subprocess.Popen([
+                        "open",
+                        "x-apple.systempreferences:com.apple.settings.privacy"
+                        "?Privacy_ScreenCapture",
+                    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    print("[sync] 已打开屏幕录制设置页，请关闭再开启「微信公众号」",
+                          flush=True)
+                self._sleep_with_heartbeat(delay, "rate-blank-capture")
+                self._finish_rate_recovery(account, delay, "blank_capture")
+                return
+
             # 权限/导航/截图失败：不能写成“无弹窗”，也不能按普通频率
             # 限流睡 30~60 分钟后掩盖问题。低速重试，并在连续失败后
             # 进入人工验证闸门。
@@ -928,8 +1056,9 @@ class Crawl:
         self._notify_manual_once(
             "微信读书文章接口暂时受限，已自动降低重试频率；无需反复点击立即同步")
         self._solving = False
-        if self.wake_event is not None:
-            self.wake_event.set()
+        # 注意：这里不能 set(wake_event)。本函数由主循环同步调用，
+        # 唤醒事件会让刚进入的冷却被主循环误判为"手动唤醒"立即短路，
+        # 形成 冷却→撞限流→冷却 的每分钟循环，限流窗口永远热着。
 
     def _start_risk_recovery(self, account=None, code=None):
         """启动/确保风控恢复流程在跑：打开客户端 -> 导航触发校验 -> 自动作答。
@@ -1245,7 +1374,22 @@ class Crawl:
     def _sync(self, store):
         from sub import runtime_state
 
-        crawler = Crawler(WeReadSession(), store=store)
+        crawler_kwargs = {}
+        if time.time() < self._slow_crawl_until:
+            # 风控刚解除的观察期：把请求间隔整体放慢，避免恢复后
+            # 连续爬取立刻再撞 -2041（限流按速率，试探单发过≠爬取过）
+            from weread_crawler import config as wr_config
+            factor = float(os.getenv("WEREAD_RISK_SLOW_FACTOR", "3"))
+            crawler_kwargs = dict(
+                page_interval=wr_config.DEFAULT_PAGE_INTERVAL * factor,
+                account_interval=wr_config.DEFAULT_ACCOUNT_INTERVAL * factor,
+                content_interval=max(
+                    2.0, wr_config.DEFAULT_CONTENT_INTERVAL * min(factor, 2)),
+            )
+            print(f"[sync] 风控恢复低速模式：请求间隔 x{factor}"
+                  f"（剩余 {int((self._slow_crawl_until - time.time()) / 60)} 分钟）",
+                  flush=True)
+        crawler = Crawler(WeReadSession(), store=store, **crawler_kwargs)
         self._crawler = crawler
 
         def _activity(phase, **fields):

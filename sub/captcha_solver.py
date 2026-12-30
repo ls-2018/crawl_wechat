@@ -36,6 +36,9 @@ import requests
 # 最近一次求解是否因窗口最小化/其他桌面而暂停；调度层据此降低重试频率。
 LAST_BLOCKED_HIDDEN = False
 
+# 空截图时一次性拉起屏幕录制授权框的冷却起点（避免反复弹系统框）
+_SCREEN_REQUEST_AT = 0.0
+
 try:  # 单独运行时也加载项目 .env
     from dotenv import load_dotenv
     from weread_crawler.config import PROJECT_ROOT
@@ -476,6 +479,39 @@ def _save_selfcheck_snapshot(image_path, round_no):
         return ""
 
 
+def _save_nodialog_snapshot(image_path):
+    """no_dialog/空截图时留档，便于核对 app 实际截到的像素（最多 10 张）。"""
+    try:
+        log_dir = Path.home() / ".wechat_crawler" / "logs" / "captcha_debug"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        target = log_dir / f"nodialog_{int(time.time())}.png"
+        with open(image_path, "rb") as src, open(target, "wb") as dst:
+            dst.write(src.read())
+        files = sorted(log_dir.glob("*.png"), key=lambda p: p.stat().st_mtime)
+        for old in files[:-10]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+        return str(target)
+    except Exception:
+        return ""
+
+
+def _request_screen_capture_once():
+    """空截图（屏幕录制权限实际失效）时一次性拉起系统授权框，10 分钟冷却。"""
+    global _SCREEN_REQUEST_AT
+    now = time.time()
+    if now - _SCREEN_REQUEST_AT < 600:
+        return
+    _SCREEN_REQUEST_AT = now
+    try:
+        from Quartz import CGRequestScreenCaptureAccess
+        CGRequestScreenCaptureAccess()
+    except Exception:
+        pass
+
+
 def _captcha_selfcheck(image_path, round_no, answered, answers, shot_signatures):
     """超过 10 轮后的确定性自检，不再继续盲目让模型作答。
 
@@ -655,11 +691,49 @@ def _solve_once_impl(max_rounds=None, wait_first=150.0, account_name=None,
             time.sleep(2.0)
         else:
             if initial_screenshots_ok > 0:
-                print("[captcha] 等待校验弹窗超时：截图可用，未检测到弹窗",
-                      flush=True)
-                _record_outcome(outcome, False, "no_dialog",
-                                f"{initial_screenshots_ok} successful screenshots",
-                                screenshots_ok=initial_screenshots_ok)
+                # 截图"成功"却检测不到弹窗：区分真无弹窗 vs 空截图。
+                # 屏幕录制权限对重打包后的新二进制实际失效时，screencapture
+                # 仍返回合法 PNG（窗框+壁纸）但微信读书窗口内容被抹空，
+                # 表现为既无蓝色带也几乎无 OCR 文字。
+                text_count = 0
+                try:
+                    text_count = len(_ocr_text_boxes(tmp))
+                except Exception:
+                    text_count = 0
+                band_found = False
+                try:
+                    from PIL import Image
+                    with Image.open(tmp) as im:
+                        hdr, _cfm = _find_dialog_bands(im.convert("RGB"))
+                        band_found = hdr is not None
+                except Exception:
+                    band_found = False
+                saved = _save_nodialog_snapshot(tmp)
+                if text_count < 5 and not band_found:
+                    print(f"[captcha] 截图内容为空（OCR {text_count} 条文字、"
+                          f"无蓝色带）：屏幕录制权限可能已失效，无法捕获微信读书"
+                          f"窗口内容。留档={saved}；已尝试拉起系统授权框", flush=True)
+                    _request_screen_capture_once()
+                    try:
+                        from sub import notifications
+                        notifications.notify(
+                            title="公众号爬虫：屏幕录制权限失效",
+                            message="验证码截图内容为空。请在 系统设置→隐私与安全性"
+                                    "→屏幕录制 中关闭再开启「微信公众号」，然后重启 app",
+                        )
+                    except Exception:
+                        pass
+                    _record_outcome(outcome, False, "blank_capture",
+                                    f"OCR {text_count} texts, band={band_found}; "
+                                    f"saved={saved}",
+                                    screenshots_ok=initial_screenshots_ok)
+                else:
+                    print(f"[captcha] 等待校验弹窗超时：截图可用"
+                          f"（OCR {text_count} 条文字、蓝带={band_found}），"
+                          f"未检测到弹窗；留档={saved}", flush=True)
+                    _record_outcome(outcome, False, "no_dialog",
+                                    f"{initial_screenshots_ok} successful screenshots",
+                                    screenshots_ok=initial_screenshots_ok)
             else:
                 print("[captcha] 等待校验弹窗超时：没有一次截图成功，"
                       "不能判定为无弹窗", flush=True)
